@@ -1,0 +1,76 @@
+name: Publish Windows x64 release
+run-name: Publish release ${{ inputs.release_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: GitHub draft release ID
+        required: true
+        type: string
+      commit:
+        description: Tested commit for the version tag
+        required: true
+        type: string
+      package_blob:
+        description: Git blob ID of the tested ZIP (no branch or commit needed)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency: release-${{ inputs.release_id }}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RELEASE_ID: ${{ inputs.release_id }}
+      COMMIT: ${{ inputs.commit }}
+      BLOB: ${{ inputs.package_blob }}
+    steps:
+      - name: Verify the tag, draft and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_ID =~ ^[0-9]+$ ]]
+          oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+          [[ $COMMIT =~ $oid && $BLOB =~ $oid ]]
+          gh api "repos/$REPO/releases/$RELEASE_ID" > draft.json
+          jq -e '.draft and (.prerelease | not)' draft.json
+          tag=$(jq -r '.tag_name' draft.json)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $(gh api "repos/$REPO/commits/$tag" --jq .sha) == "$COMMIT" ]]
+          file="TypeRelay-${tag#v}-windows-x64.zip"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/git/blobs/$BLOB" > "$file"
+          sha256sum "$file" > "$file.sha256"
+          jq -r '.body' draft.json | tr -d '\r' | grep -Fx -f "$file.sha256"
+          unzip -tq "$file"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "FILE=$file" >> "$GITHUB_ENV"
+
+      - name: Upload, download and compare both assets before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$REPO/releases"
+          for asset in "$FILE" "$FILE.sha256"; do
+            if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' draft.json; then
+              gh release upload "$TAG" "$asset" --repo "$REPO"
+            fi
+          done
+          gh api "$api/$RELEASE_ID" > ready.json
+          jq -e --slurpfile old draft.json '.draft and (.prerelease | not) and
+            .tag_name == $old[0].tag_name and .body == $old[0].body and
+            (.assets | length == 2)' ready.json
+          for asset in "$FILE" "$FILE.sha256"; do
+            id=$(jq -er --arg name "$asset" '.assets[] | select(.name == $name and .state == "uploaded") | .id' ready.json)
+            gh api -H 'Accept: application/octet-stream' "$api/assets/$id" | cmp - "$asset"
+          done
+          [[ $(gh api "repos/$REPO/commits/$TAG" --jq .sha) == "$COMMIT" ]]
+          gh api --method PATCH "$api/$RELEASE_ID" -F draft=false --jq .html_url
