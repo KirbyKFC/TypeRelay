@@ -45,6 +45,7 @@ pub const CLOSE_PANEL: i32 = 133;
 pub const ENTRY_HINT: i32 = 134;
 pub const COMPRESS: i32 = 135;
 pub const RESUME_TEXT: i32 = 136;
+pub const SEND_RECEIVER: i32 = 137;
 
 pub fn choose_text(parent: HWND, total: usize, remaining: usize) -> TextChoice {
     use windows_sys::Win32::UI::Controls::{
@@ -273,7 +274,8 @@ pub fn layout(main: HWND, panel: HWND, cfg: &Settings, font: HFONT) {
     send(edit, 0x150a, 7, 7);
     send(edit, 0x150c, 1, 0);
     l.add(COUNT, "STATIC", "0 个字符 · 0 行", 0, [19, 219, 240, 23]);
-    l.label("可拖入文本文件。仅向已授权的目标发送。", 297, 219, 465);
+    l.label("可拖入文本文件。仅向已授权的目标发送。", 262, 219, 338);
+    l.button(SEND_RECEIVER, "发送接收页源码", 606, 214, 156);
     l.add(
         0,
         "BUTTON",

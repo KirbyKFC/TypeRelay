@@ -22,8 +22,11 @@ use typerelay::{
     text,
 };
 
+const RECEIVER: &str = include_str!(concat!(env!("OUT_DIR"), "/rx47.html"));
+
 pub enum Task {
     Text(String),
+    Receiver,
     Compressed {
         value: String,
         entry: Option<String>,
@@ -85,7 +88,7 @@ impl Job {
             Err(invalid("未确认发送"))
         }
     }
-    fn begin(&self, total: usize, scan: bool, base: usize) -> Result<Run<'_>> {
+    fn begin(&self, total: usize, scan: bool, base: usize, target: &str) -> Result<Run<'_>> {
         let ms = (self.settings.countdown * 1000).max(350);
         let mut last = None;
         let mut due = Instant::now() + Duration::from_millis(ms as u64);
@@ -105,7 +108,7 @@ impl Job {
                 let msg = if held {
                     "请松开快捷键或鼠标".into()
                 } else {
-                    format!("{seconds} 秒后开始 · 请点进目标区域 · Esc 取消")
+                    format!("{seconds} 秒后开始 · 请点击{target} · Esc 取消")
                 };
                 let _ = self.tx.send(Notice::Countdown(msg));
             }
@@ -188,29 +191,18 @@ impl Job {
                         "即将输入 {count} 个字符。请确认目标可以接收这些内容。"
                     ))?
                 }
-                let mut run = self.begin(count, scan, 0)?;
-                let mut fallback = false;
-                let result = value.chars().try_for_each(|ch| {
-                    run.ready(true)?;
-                    fallback |= run.keyboard.character(
-                        ch,
-                        cfg.newline == 1,
-                        cfg.hold,
-                        &run.timer,
-                        &self.control,
-                    )?;
-                    run.position += 1;
-                    run.after();
-                    Ok(())
-                });
+                let run = self.begin(count, scan, 0, "目标输入框")?;
                 let hint = if skipped > 0 {
                     format!("已忽略 {skipped} 个特殊字符，请核对")
-                } else if fallback {
-                    "部分字符使用了 Unicode，请核对".into()
                 } else {
                     "请核对目标内容".into()
                 };
-                Ok(run.summary(result, &hint))
+                Ok(run.text(&value, cfg.newline == 1, &hint))
+            }
+            Task::Receiver => {
+                // Type the page verbatim into a blank editor, before a receiver exists.
+                let run = self.begin(RECEIVER.len(), cfg.scan, 0, "目标端的空白记事本")?;
+                Ok(run.text(RECEIVER, false, "请另存为 rx47.html，再用浏览器打开"))
             }
             Task::File { path, entry } => {
                 let packet = Packet::open(&path, || cancelled(&self.control))?;
@@ -269,7 +261,7 @@ impl Job {
             "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符，末尾自动发送 End 键校验\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
             packet.sha(), plan.count()
         ))?;
-        let mut run = self.begin(plan.count(), true, plan.start())?;
+        let mut run = self.begin(plan.count(), true, plan.start(), "网页接收区")?;
         let key = packet.key().to_owned();
         let mut save = Checkpoint {
             path: &self.path,
@@ -393,6 +385,29 @@ impl Run<'_> {
             return Ok((cap, now));
         }
     }
+    fn text(mut self, value: &str, shift_enter: bool, hint: &str) -> String {
+        let mut fallback = false;
+        let result = value.chars().try_for_each(|ch| {
+            self.ready(true)?;
+            fallback |= self.keyboard.character(
+                ch,
+                shift_enter,
+                self.job.settings.hold,
+                &self.timer,
+                &self.job.control,
+            )?;
+            self.position += 1;
+            self.after();
+            Ok(())
+        });
+        let hint = if fallback {
+            "部分字符使用了 Unicode，请核对"
+        } else {
+            hint
+        };
+        self.summary(result, hint)
+    }
+
     fn bytes(&mut self, mut data: &[u8], save: &mut Checkpoint<'_>) -> Result<()> {
         let cfg = &self.job.settings;
         let single = cfg.hold != 0 || cfg.delay != 0;

@@ -1,4 +1,23 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn receiver() -> String {
+    const SOURCE: &str = "receivers/rx47.html";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    if !cfg!(feature = "compact-receiver") {
+        return fs::read_to_string(SOURCE).unwrap().replace("\r\n", "\n");
+    }
+    println!("cargo:rerun-if-changed=receivers/compact.cjs");
+    let output = Command::new("node")
+        .args(["receivers/compact.cjs", SOURCE])
+        .output()
+        .expect("Install Node.js for compact-receiver (see README.md)");
+    assert!(
+        output.status.success(),
+        "rx47: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=TypeRelay.ico");
@@ -8,6 +27,11 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let html = receiver();
+    // Only printable US keys and explicit line breaks are safe in a plain editor.
+    assert!(html.starts_with("<!doctype html>") && html.trim_end().ends_with("</script>"));
+    assert!(html.bytes().all(|b| matches!(b, b' '..=b'~' | b'\n')));
+    fs::write(out.join("rx47.html"), html).unwrap();
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let file = out.join(if msvc { "TypeRelay.res" } else { "TypeRelay.o" });
     let result = if msvc {

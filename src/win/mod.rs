@@ -173,7 +173,7 @@ impl App {
         ini.save(&self.path)
     }
     fn enable(&self, busy: bool) {
-        for id in (CLIP..=LIMIT).chain([COMPRESS, RESUME_TEXT]) {
+        for id in (CLIP..=LIMIT).chain([COMPRESS, RESUME_TEXT, SEND_RECEIVER]) {
             if id != COUNT {
                 unsafe {
                     EnableWindow(self.ctrl(id), (!busy) as i32);
@@ -205,6 +205,7 @@ impl App {
         let status = match &task {
             Task::File { .. } => "正在计算 SHA-256 并核对传输范围…",
             Task::Load(_) => "正在读取文本…",
+            Task::Receiver => "准备发送接收页源码，请点击目标端的空白记事本…",
             Task::Compressed { .. } => "正在压缩文本并核对传输范围…",
             _ => "正在准备文本…",
         };
@@ -363,6 +364,7 @@ impl App {
                 }
             }
             START => self.start(Task::Text(get(self.ctrl(EDIT))))?,
+            SEND_RECEIVER => self.start(Task::Receiver)?,
             OPEN => {
                 if let Some(path) = choose(self.main, &self.dir, "打开文本文件") {
                     self.start(Task::Load(path))?
