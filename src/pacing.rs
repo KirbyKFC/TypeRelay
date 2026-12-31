@@ -56,6 +56,16 @@ pub fn submitted(requested: usize, events: usize) -> (usize, Option<usize>) {
     (n / 2, (n % 2 == 1).then_some(n))
 }
 
+/// Target period and guard time on each side of a shifted key, in clock ticks.
+/// The guard fits inside the period. Zero speed means no scheduled waiting.
+pub fn auto_timing(freq: i64, rate: u32) -> (i64, i64) {
+    if rate == 0 {
+        return (0, 0);
+    }
+    let period = freq / i64::from(rate);
+    (period, (period / 8).min(freq / 200))
+}
+
 pub struct Pacer {
     freq: i64,
     due: i64,
@@ -74,6 +84,9 @@ impl Pacer {
     pub fn reset(&mut self) {
         self.due = 0;
         self.remainder = 0;
+    }
+    pub fn shift_ticks(&self) -> i64 {
+        auto_timing(self.freq, self.rate).1
     }
     pub fn remaining(&mut self, now: i64, rate: u32) -> i64 {
         if self.rate != rate {
@@ -97,5 +110,52 @@ impl Pacer {
         let sum = ticks + self.remainder;
         self.due += sum / r;
         self.remainder = sum % r;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_rates_preserve_fractional_ticks_across_batches() {
+        let freq = 10_000_000;
+        for rate in [1001, 1500, 2000, 3333, 5000, 9999, 10000] {
+            for batch in [1, 4] {
+                let mut clock = Pacer::new(freq);
+                let mut now = 1;
+                let mut count = 0;
+                while count < rate {
+                    assert_eq!(clock.remaining(now, rate), 0);
+                    let n = batch.min(rate - count);
+                    clock.sent(now, n as usize);
+                    let wait = clock.remaining(now, rate);
+                    assert!(wait > 0);
+                    now += wait;
+                    count += n;
+                }
+                assert_eq!(now - 1, freq);
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_delays_follow_live_speed_changes() {
+        let mut clock = Pacer::new(10_000_000);
+        for (rate, period, shift) in [
+            (500, 20_000, 2_500),
+            (1000, 10_000, 1_250),
+            (1001, 9_990, 1_248),
+            (2000, 5_000, 625),
+            (5000, 2_000, 250),
+            (10_000, 1_000, 125),
+            (1, 10_000_000, 50_000),
+            (0, 0, 0),
+        ] {
+            assert_eq!(clock.remaining(100, rate), 0);
+            assert_eq!(clock.shift_ticks(), shift);
+            clock.sent(100, 1);
+            assert_eq!(clock.remaining(100, rate), period);
+        }
     }
 }

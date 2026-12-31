@@ -120,8 +120,13 @@ impl Job {
         }
         let keyboard = Keyboard::new(scan)?;
         keyboard.target.check(&self.control)?;
-        let timer = Timer::new();
+        let timer = Timer::new(self.settings.timer);
         let clock = Pacer::new(timer.freq);
+        let key_delay = if self.settings.auto_delay {
+            0
+        } else {
+            self.settings.delay.ticks(timer.freq)
+        };
         let start = Instant::now();
         let _ = self.tx.send(Notice::Status(format!(
             "本机 {base} / {} · 正在输入",
@@ -138,6 +143,7 @@ impl Job {
             position: 0,
             last: start,
             previous: 0,
+            key_delay,
             extra_delay: 0,
         })
     }
@@ -320,14 +326,15 @@ struct Run<'a> {
     base: usize,
     position: usize,
     previous: usize,
+    key_delay: i64,
     extra_delay: i64,
 }
 impl Run<'_> {
     fn after(&mut self) {
-        self.extra_delay = if self.job.settings.delay == 0 {
+        self.extra_delay = if self.key_delay == 0 {
             0
         } else {
-            ticks() + self.timer.freq * self.job.settings.delay as i64 / 1000
+            ticks() + self.key_delay
         };
     }
     fn progress(&mut self, paused: bool, rate: u32) {
@@ -352,9 +359,9 @@ impl Run<'_> {
         let state = if paused {
             "暂停 · 核对位置后继续".into()
         } else if rate == 0 {
-            "不限速".into()
+            "全速".into()
         } else {
-            format!("限速 {rate}")
+            format!("目标 {rate} 字/秒")
         };
         let _ = self.job.tx.send(Notice::Status(format!(
             "本机 {} / {}  ·  当前 {current:.0}  平均 {avg:.0} 字/秒  ·  剩余 {eta}  ·  {state}",
@@ -393,10 +400,17 @@ impl Run<'_> {
         let mut fallback = false;
         let result = value.chars().try_for_each(|ch| {
             self.ready(true)?;
+            // Pacer already schedules successive key starts including fractional
+            // ticks. Never add another full period after releasing the key.
+            let shift_ticks = if self.job.settings.auto_delay {
+                self.clock.shift_ticks()
+            } else {
+                self.job.settings.hold.ticks(self.timer.freq)
+            };
             fallback |= self.keyboard.character(
                 ch,
                 shift_enter,
-                self.job.settings.hold,
+                shift_ticks,
                 &self.timer,
                 &self.job.control,
             )?;
@@ -413,8 +427,9 @@ impl Run<'_> {
     }
 
     fn bytes(&mut self, mut data: &[u8], save: &mut Checkpoint<'_>) -> Result<()> {
-        let cfg = &self.job.settings;
-        let single = cfg.hold != 0 || cfg.delay != 0;
+        // Base47 uses only unshifted keys. Only a manual post-key delay
+        // requires individual submissions.
+        let single = self.key_delay != 0;
         while !data.is_empty() {
             if save.key.is_some() && self.position == save.upper {
                 save.write((self.position + 8192).min(self.total))?;
@@ -428,7 +443,7 @@ impl Run<'_> {
                 self.keyboard.character(
                     data[0] as char,
                     false,
-                    cfg.hold,
+                    0,
                     &self.timer,
                     &self.job.control,
                 )?;

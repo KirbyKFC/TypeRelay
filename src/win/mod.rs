@@ -65,7 +65,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 push(Event::Click(id))
             }
         }
-        WM_HOTKEY => push(Event::Click(if w == 1 { CLIP_RUN } else { STOP })),
+        WM_HOTKEY if w != 1 || unsafe { IsWindowEnabled(h) } != 0 => {
+            push(Event::Click(if w == 1 { CLIP_RUN } else { STOP }))
+        }
         WM_CLOSE => push(Event::Close),
         WM_DROPFILES => push(Event::Drop(drop_path(w as HDROP))),
         TRAY => match l as u32 {
@@ -93,7 +95,7 @@ struct App {
     main: HWND,
     panel: HWND,
     path: PathBuf,
-    dir: String,
+    cfg: Settings,
     active: Option<Active>,
     tray: bool,
     hide_at: Option<Instant>,
@@ -154,27 +156,37 @@ impl App {
             encoding: index(ENCODING),
             newline: index(NEWLINE),
             countdown: n(COUNTDOWN, "倒计时", 0, 30)?,
-            delay: n(DELAY, "字符间隔", 0, 1000)?,
-            hold: n(HOLD, "Shift 间隔", 0, 500)?,
-            rate: n(RATE, "限速", 0, 10000)?,
-            batch: n(BATCH, "批量", 1, 64)?,
+            rate: n(RATE, "速度", 0, 10000)?,
             threshold: n(LIMIT, "确认字数", 1, 1000000)?,
             spaces: self.flag(SPACES),
             top: self.flag(TOP),
             confirm: self.flag(CONFIRM),
             hide: self.flag(HIDE),
             frames: self.flag(FRAMES),
-            dir: self.dir.clone(),
+            ..self.cfg.clone()
         })
     }
+    fn timing_hint(&self) {
+        set(
+            self.ctrl(TIMING_HINT),
+            if self.cfg.auto_delay {
+                "按键和 Shift 延迟随速度自动调整"
+            } else {
+                "已启用手动延迟，可在高级设置中调整"
+            },
+        );
+    }
     fn save(&self) -> Result<()> {
+        self.store(&self.settings()?)
+    }
+    fn store(&self, settings: &Settings) -> Result<()> {
         let mut ini = Ini::load(&self.path)?;
-        self.settings()?.store(&mut ini);
+        settings.store(&mut ini);
         ini.save(&self.path)
     }
     fn enable(&self, busy: bool) {
-        for id in (CLIP..=LIMIT).chain([COMPRESS, RESUME_TEXT, SEND_RECEIVER]) {
-            if id != COUNT {
+        for id in (CLIP..=LIMIT).chain([COMPRESS, RESUME_TEXT, SEND_RECEIVER, ADVANCED]) {
+            if !matches!(id, COUNT | DELAY | HOLD | BATCH) {
                 unsafe {
                     EnableWindow(self.ctrl(id), (!busy) as i32);
                 }
@@ -191,7 +203,7 @@ impl App {
         if let Task::Load(path) | Task::File { path, .. } = &task
             && let Some(dir) = path.parent()
         {
-            self.dir = dir.to_string_lossy().into_owned()
+            self.cfg.dir = dir.to_string_lossy().into_owned()
         }
         let settings = self.settings()?;
         let control = Arc::new(Control::new(settings.rate));
@@ -355,6 +367,14 @@ impl App {
             _ if self.active.is_some() => {}
             TOP => topmost(self.main, self.flag(TOP)),
             FRAMES => self.hint(),
+            ADVANCED => {
+                let mut draft = self.settings()?;
+                if advanced(self.main, &mut draft)? {
+                    self.store(&draft)?;
+                    self.cfg = draft;
+                    self.timing_hint();
+                }
+            }
             CLEAR => self.edit(""),
             CLIP | CLIP_RUN => {
                 let value = clipboard(self.main)?;
@@ -366,7 +386,7 @@ impl App {
             START => self.start(Task::Text(get(self.ctrl(EDIT))))?,
             SEND_RECEIVER => self.start(Task::Receiver)?,
             OPEN => {
-                if let Some(path) = choose(self.main, &self.dir, "打开文本文件") {
+                if let Some(path) = choose(self.main, &self.cfg.dir, "打开文本文件") {
                     self.start(Task::Load(path))?
                 }
             }
@@ -385,7 +405,7 @@ impl App {
                         value: get(self.ctrl(EDIT)),
                         entry,
                     })?
-                } else if let Some(path) = choose(self.main, &self.dir, "选择发送的原始文件")
+                } else if let Some(path) = choose(self.main, &self.cfg.dir, "选择发送的原始文件")
                 {
                     self.start(Task::File { path, entry })?
                 }
@@ -570,13 +590,14 @@ fn windows() -> Result<()> {
             main,
             panel,
             path,
-            dir: cfg.dir,
+            cfg,
             active: None,
             tray,
             hide_at: None,
             quit: false,
         };
         app.hint();
+        app.timing_hint();
         app.enable(false);
         if RegisterHotKey(main, 1, MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, b'V' as u32) == 0 {
             app.status("Ctrl+Alt+V 正被占用，请使用窗口按钮");

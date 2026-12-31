@@ -168,7 +168,7 @@ impl Keyboard {
         &self,
         ch: char,
         shift_enter: bool,
-        hold: u32,
+        shift_ticks: i64,
         timer: &Timer,
         c: &Control,
     ) -> Result<bool> {
@@ -192,11 +192,11 @@ impl Keyboard {
             return Err(invalid("没有对应扫描码"));
         }
         let wait = || -> Result<()> {
-            let due = ticks() + hold as i64 * timer.freq / 1000;
+            let due = ticks() + shift_ticks;
             loop {
                 self.target.check(c)?;
                 let left = due - ticks();
-                if left <= 0 {
+                if left <= 0 || timer.short_guard(due) {
                     return Ok(());
                 }
                 timer.wait(left);
@@ -207,19 +207,13 @@ impl Keyboard {
         } else {
             None
         };
-        if shift && hold != 0 {
+        if shift && shift_ticks != 0 {
             wait()?
         }
         self.target.check(c)?;
-        if hold == 0 {
-            pair(code, KEYEVENTF_SCANCODE)?
-        } else {
-            let key = Held::press(code)?;
-            wait()?;
-            key.release()?;
-        }
+        pair(code, KEYEVENTF_SCANCODE)?;
         if let Some(shift) = modifier {
-            if hold != 0 {
+            if shift_ticks != 0 {
                 wait()?
             }
             shift.release()?;
