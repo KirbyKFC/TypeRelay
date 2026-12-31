@@ -34,12 +34,18 @@ pub enum Task {
     },
     Load(PathBuf),
 }
-pub enum Prompt {
-    Confirm(String),
-    Unicode(usize),
+pub enum TextChoice {
+    Unicode,
+    Skip,
+    Cancel,
 }
 pub enum Notice {
-    Confirm(Prompt, Sender<bool>),
+    Confirm(String, Sender<bool>),
+    ChooseText {
+        total: usize,
+        remaining: usize,
+        reply: Sender<TextChoice>,
+    },
     Loaded(String),
     Countdown(String),
     Status(String),
@@ -58,18 +64,25 @@ impl Job {
             .unwrap_or_else(|e| format!("已停止 · {e}"));
         let _ = self.tx.send(Notice::Done(result));
     }
-    fn confirm(&self, msg: Prompt) -> Result<()> {
+    fn ask<T>(&self, request: impl FnOnce(Sender<T>) -> Notice) -> Result<T> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .send(Notice::Confirm(msg, tx))
+            .send(request(tx))
             .map_err(|_| invalid("窗口已关闭"))?;
         loop {
             cancelled(&self.control)?;
             match rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(true) => return Ok(()),
+                Ok(choice) => return Ok(choice),
                 Err(RecvTimeoutError::Timeout) => {}
                 _ => return Err(invalid("未确认发送")),
             }
+        }
+    }
+    fn confirm(&self, message: String) -> Result<()> {
+        if self.ask(|tx| Notice::Confirm(message, tx))? {
+            Ok(())
+        } else {
+            Err(invalid("未确认发送"))
         }
     }
     fn begin(&self, total: usize, scan: bool, base: usize) -> Result<Run<'_>> {
@@ -145,19 +158,37 @@ impl Job {
         match task {
             Task::Load(_) => unreachable!(),
             Task::Text(value) => {
-                let value = text::prepare(&value, cfg.newline, cfg.spaces);
-                let count = value.chars().count();
+                let mut value = text::prepare(&value, cfg.newline, cfg.spaces);
+                let mut count = value.chars().count();
                 if count == 0 {
                     return Err(invalid("没有可输入的文本"));
                 }
+                let mut scan = cfg.scan;
+                let mut skipped = 0;
                 if text::needs_unicode(&value) {
-                    self.confirm(Prompt::Unicode(count))?;
+                    let remaining = value.chars().filter(|&ch| text::scan_char(ch)).count();
+                    match self.ask(|reply| Notice::ChooseText {
+                        total: count,
+                        remaining,
+                        reply,
+                    })? {
+                        TextChoice::Unicode => scan = false,
+                        TextChoice::Skip => {
+                            if remaining == 0 {
+                                return Err(invalid("忽略特殊字符后没有可输入的内容"));
+                            }
+                            value.retain(text::scan_char);
+                            skipped = count - remaining;
+                            count = remaining;
+                        }
+                        TextChoice::Cancel => return Err(invalid("已取消本次输入，原文已保留")),
+                    }
                 } else if cfg.confirm && count > cfg.threshold as usize {
-                    self.confirm(Prompt::Confirm(format!(
+                    self.confirm(format!(
                         "即将输入 {count} 个字符。请确认目标可以接收这些内容。"
-                    )))?
+                    ))?
                 }
-                let mut run = self.begin(count, cfg.scan, 0)?;
+                let mut run = self.begin(count, scan, 0)?;
                 let mut fallback = false;
                 let result = value.chars().try_for_each(|ch| {
                     run.ready(true)?;
@@ -172,14 +203,14 @@ impl Job {
                     run.after();
                     Ok(())
                 });
-                Ok(run.summary(
-                    result,
-                    if fallback {
-                        "部分字符使用了 Unicode，请核对"
-                    } else {
-                        "请核对目标内容"
-                    },
-                ))
+                let hint = if skipped > 0 {
+                    format!("已忽略 {skipped} 个特殊字符，请核对")
+                } else if fallback {
+                    "部分字符使用了 Unicode，请核对".into()
+                } else {
+                    "请核对目标内容".into()
+                };
+                Ok(run.summary(result, &hint))
             }
             Task::File { path, entry } => {
                 let packet = Packet::open(&path, || cancelled(&self.control))?;
@@ -234,10 +265,10 @@ impl Job {
                 "核对文件名与 SHA-256，未校验请点 Verify",
             )
         };
-        self.confirm(Prompt::Confirm(format!(
+        self.confirm(format!(
             "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符，末尾自动发送 End 键校验\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
             packet.sha(), plan.count()
-        )))?;
+        ))?;
         let mut run = self.begin(plan.count(), true, plan.start())?;
         let key = packet.key().to_owned();
         let mut save = Checkpoint {

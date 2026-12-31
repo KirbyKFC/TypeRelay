@@ -46,7 +46,7 @@ pub const ENTRY_HINT: i32 = 134;
 pub const COMPRESS: i32 = 135;
 pub const RESUME_TEXT: i32 = 136;
 
-pub fn confirm_unicode(parent: HWND, count: usize) -> bool {
+pub fn choose_text(parent: HWND, total: usize, remaining: usize) -> TextChoice {
     use windows_sys::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
         TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
@@ -54,7 +54,11 @@ pub fn confirm_unicode(parent: HWND, count: usize) -> bool {
     let buttons = [
         TASKDIALOG_BUTTON {
             nButtonID: IDCONTINUE,
-            pszButtonText: w!("继续"),
+            pszButtonText: w!("使用Unicode方式输入"),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDIGNORE,
+            pszButtonText: w!("忽略特殊字符并输入"),
         },
         TASKDIALOG_BUTTON {
             nButtonID: IDCANCEL,
@@ -62,7 +66,7 @@ pub fn confirm_unicode(parent: HWND, count: usize) -> bool {
         },
     ];
     let body = wide(&format!(
-        "这 {count} 个字符中含有中文或其他特殊字符。继续时将尝试使用 Unicode 输入，远程桌面可能丢字或乱码。\n\n建议关闭后改用“压缩发送文本”，原文会保留。"
+        "共 {total} 个字符，忽略特殊字符后剩余 {remaining} 个。\n\nUnicode 输入在远程桌面可能丢字。建议关闭后改用“压缩发送文本”。原文会保留。"
     ));
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -77,22 +81,30 @@ pub fn confirm_unicode(parent: HWND, count: usize) -> bool {
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         nDefaultButton: IDCANCEL,
+        cxWidth: 340,
         ..Default::default()
     };
     let mut choice = IDCANCEL;
     // All text and button storage lives until the modal dialog returns.
     let hr = unsafe { TaskDialogIndirect(&config, &mut choice, null_mut(), null_mut()) };
     if hr < 0 {
-        return unsafe {
+        let fallback = wide(&format!(
+            "共 {total} 个字符，忽略特殊字符后剩余 {remaining} 个。\n\n是：使用Unicode方式输入\n否：忽略特殊字符并输入\n取消：关闭并保留原文，推荐改用压缩发送文本。"
+        ));
+        choice = unsafe {
             MessageBoxW(
                 parent,
-                body.as_ptr(),
+                fallback.as_ptr(),
                 TITLE,
-                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
             )
-        } == IDOK;
+        };
     }
-    choice == IDCONTINUE
+    match choice {
+        IDCONTINUE | IDYES => TextChoice::Unicode,
+        IDIGNORE | IDNO => TextChoice::Skip,
+        _ => TextChoice::Cancel,
+    }
 }
 
 pub fn wide(s: &str) -> Vec<u16> {

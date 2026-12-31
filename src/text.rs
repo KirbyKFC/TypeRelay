@@ -102,10 +102,13 @@ pub fn prepare(s: &str, newline: usize, spaces: bool) -> String {
     text
 }
 
-/// Check the prepared text against the keys handled by Keyboard::character.
+/// Printable US keyboard characters plus the two supported control keys.
+pub fn scan_char(ch: char) -> bool {
+    matches!(ch, ' '..='~' | '\n' | '\t')
+}
+
 pub fn needs_unicode(text: &str) -> bool {
-    text.bytes()
-        .any(|b| !matches!(b, b' '..=b'~' | b'\n' | b'\t'))
+    !text.chars().all(scan_char)
 }
 
 // In protocol alphabet order. Physical set-1 positions also distinguish US from alternative layouts.
