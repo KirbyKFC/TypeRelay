@@ -43,6 +43,8 @@ pub const EXIT: i32 = 131;
 pub const RESTORE: i32 = 132;
 pub const CLOSE_PANEL: i32 = 133;
 pub const ENTRY_HINT: i32 = 134;
+pub const COMPRESS: i32 = 135;
+pub const RESUME_TEXT: i32 = 136;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -192,8 +194,8 @@ pub fn layout(main: HWND, panel: HWND, cfg: &Settings, font: HFONT) {
     let l = Layout { parent: main, font };
     l.button(CLIP, "读取剪贴板", 18, 14, 112);
     l.button(CLIP_RUN, "读取并发送", 138, 14, 117);
-    l.button(OPEN, "打开文本…", 263, 14, 106);
-    l.button(CLEAR, "清空", 377, 14, 68);
+    l.button(OPEN, "打开文本文件", 263, 14, 128);
+    l.button(CLEAR, "清空", 399, 14, 68);
     l.label("文件编码", 485, 21, 75);
     l.combo(ENCODING, &text::ENCODINGS, cfg.encoding, 560, 17, 90);
     l.check(TOP, "窗口置顶", cfg.top, 670, 18, 105);
@@ -214,20 +216,22 @@ pub fn layout(main: HWND, panel: HWND, cfg: &Settings, font: HFONT) {
     l.add(
         0,
         "BUTTON",
-        "  文件传输  ·  Base47 v1  ",
+        "  网页传输  ·  Base47 v1  ",
         BS_GROUPBOX as u32,
         [18, 248, 744, 108],
     );
-    l.button(FILE, "选择文件并发送…", 32, 273, 166);
-    l.check(FRAMES, "分块校验", cfg.frames, 214, 277, 110);
-    l.add(ENTRY_HINT, "STATIC", "", 0, [343, 279, 395, 23]);
-    l.button(RESUME, "续传 / 补传…", 32, 312, 166);
+    l.button(FILE, "选择文件并发送", 32, 273, 166);
+    l.button(COMPRESS, "压缩发送文本", 208, 273, 148);
+    l.check(FRAMES, "分块校验", cfg.frames, 368, 277, 106);
+    l.add(ENTRY_HINT, "STATIC", "", 0, [478, 279, 272, 23]);
+    l.button(RESUME, "续传文件", 32, 312, 166);
+    l.button(RESUME_TEXT, "续传压缩文本", 208, 312, 148);
     let entry = l.add(
         ENTRY,
         "EDIT",
         "",
         ES_AUTOHSCROLL as u32,
-        [214, 315, 532, 26],
+        [368, 315, 378, 26],
     );
     send(entry, EM_SETLIMITTEXT, 8000000, 0);
     l.label("输入方式", 20, 372, 74);

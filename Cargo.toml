@@ -1,6 +1,6 @@
 [package]
 name = "typerelay"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/KirbyKFC/TypeRelay"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 sha2 = "0.10.9"
 encoding_rs = "0.8.35"
+flate2 = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

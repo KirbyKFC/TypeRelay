@@ -1,10 +1,36 @@
-use crate::invalid;
+use crate::{invalid, protocol::Packet};
 use encoding_rs::GBK;
-use std::io::Result;
+use flate2::{Compression, GzBuilder};
+use std::io::{Cursor, Result, Write};
 
 pub const ENCODINGS: [&str; 3] = ["自动", "UTF-8", "GBK"];
 pub const LINES: [&str; 3] = ["Enter", "Shift+Enter", "不发送换行"];
 pub const MODES: [&str; 2] = ["扫描码（远程桌面）", "Unicode（本机窗口）"];
+
+/// A standard gzip file keeps older Base47 receivers usable. The fixed comment
+/// identifies a text preview. Leave the timestamp at zero for resume and repair.
+pub fn compressed_packet(
+    value: &str,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Packet<Cursor<Vec<u8>>>> {
+    if value.is_empty() {
+        return Err(invalid("请先输入要压缩的文本"));
+    }
+    if value.len() > 16 * 1024 * 1024 {
+        return Err(invalid("文本的 UTF-8 大小超过 16 MiB，请改用文件传输"));
+    }
+    if value.contains('\0') {
+        return Err(invalid("文本含空字符，请改用文件传输"));
+    }
+    let mut gzip = GzBuilder::new()
+        .comment("TR1")
+        .write(Vec::new(), Compression::default());
+    for chunk in value.as_bytes().chunks(65536) {
+        check()?;
+        gzip.write_all(chunk)?;
+    }
+    Packet::new("TypeRelay.txt.gz", Cursor::new(gzip.finish()?), check)
+}
 
 pub fn normalize(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")

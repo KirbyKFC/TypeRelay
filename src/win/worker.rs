@@ -4,7 +4,7 @@ use super::{
 };
 use std::{
     fs,
-    io::Result,
+    io::{Read, Result, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -24,6 +24,10 @@ use typerelay::{
 
 pub enum Task {
     Text(String),
+    Compressed {
+        value: String,
+        entry: Option<String>,
+    },
     File {
         path: PathBuf,
         entry: Option<String>,
@@ -172,45 +176,79 @@ impl Job {
                 ))
             }
             Task::File { path, entry } => {
-                let mut packet = Packet::open(&path, || cancelled(&self.control))?;
-                let request = match (cfg.frames, entry.as_deref()) {
-                    (false, None) => Request::Plain,
-                    (false, Some(entry)) => Request::Resume {
-                        entry,
-                        upper: ini.upper(packet.key()),
-                    },
-                    (true, None) => Request::Frames,
-                    (true, Some(code)) => Request::Repair(code),
-                };
-                let plan = packet.plan(request)?;
-                let mode = match (cfg.frames, entry.is_some()) {
-                    (false, false) => "普通包 · 使用空白接收页，重置此文件的进度".into(),
-                    (false, true) => {
-                        format!("普通续传 · 末尾匹配，从第 {} 个字符开始", plan.start() + 1)
-                    }
-                    (true, false) => "分块校验 · 使用空白接收页".into(),
-                    (true, true) => "分块补传 · 追加到原接收页，请勿 Reset".into(),
-                };
-                self.confirm(format!("{}  ·  {} 字节\nSHA-256\n{}\n\n{}\n扫描码 · 本次发送 {} 个字符\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",packet.name(),packet.bytes(),packet.sha(),mode,plan.count()))?;
-                let mut run = self.begin(plan.count(), true, plan.start())?;
-                let key = packet.key().to_owned();
-                let mut save = Checkpoint {
-                    path: &self.path,
-                    ini: &mut ini,
-                    key: (!plan.framed()).then_some(&key),
-                    base: plan.start(),
-                    upper: 0,
-                };
-                let result = packet.stream(&plan, |data| run.bytes(data, &mut save));
-                if let Err(e) = save.write(run.position) {
-                    return Err(std::io::Error::other(format!(
-                        "{} · 保存进度失败 {e}",
-                        run.summary(result, "请核对")
-                    )));
-                }
-                Ok(run.summary(result, "请点 Verify 并核对文件名与 SHA-256"))
+                let packet = Packet::open(&path, || cancelled(&self.control))?;
+                self.send_packet(packet, entry, &mut ini, None)
+            }
+            Task::Compressed { value, entry } => {
+                let packet = text::compressed_packet(&value, || cancelled(&self.control))?;
+                let bytes = value.len();
+                drop(value);
+                self.send_packet(packet, entry, &mut ini, Some(bytes))
             }
         }
+    }
+
+    fn send_packet<R: Read + Seek>(
+        &self,
+        mut packet: Packet<R>,
+        entry: Option<String>,
+        ini: &mut Ini,
+        text_bytes: Option<usize>,
+    ) -> Result<String> {
+        let cfg = &self.settings;
+        let request = match (cfg.frames, entry.as_deref()) {
+            (false, None) => Request::Plain,
+            (false, Some(entry)) => Request::Resume {
+                entry,
+                upper: ini.upper(packet.key()),
+            },
+            (true, None) => Request::Frames,
+            (true, Some(code)) => Request::Repair(code),
+        };
+        let plan = packet.plan(request)?;
+        let mode = match (cfg.frames, entry.is_some()) {
+            (false, false) => "普通包 · 使用空白接收页，重置本次传输进度".into(),
+            (false, true) => {
+                format!("普通续传 · 末尾匹配，从第 {} 个字符开始", plan.start() + 1)
+            }
+            (true, false) => "分块校验 · 使用空白接收页".into(),
+            (true, true) => "分块补传 · 追加到原接收页，请勿 Reset".into(),
+        };
+        let (description, hint) = if let Some(bytes) = text_bytes {
+            (
+                format!(
+                    "压缩文本 · UTF-8 {bytes} 字节 → gzip {} 字节\n请使用新版 rx47.html，原样保留换行和 Tab。",
+                    packet.bytes()
+                ),
+                "接收页点 Verify 解压，再点 Copy all 复制",
+            )
+        } else {
+            (
+                format!("{}  ·  {} 字节", packet.name(), packet.bytes()),
+                "请点 Verify 并核对文件名与 SHA-256",
+            )
+        };
+        self.confirm(format!(
+            "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
+            packet.sha(), plan.count()
+        ))?;
+        let mut run = self.begin(plan.count(), true, plan.start())?;
+        let key = packet.key().to_owned();
+        let mut save = Checkpoint {
+            path: &self.path,
+            ini,
+            key: (!plan.framed()).then_some(&key),
+            base: plan.start(),
+            upper: 0,
+        };
+        let result = packet.stream(&plan, |data| run.bytes(data, &mut save));
+        if let Err(e) = save.write(run.position) {
+            return Err(std::io::Error::other(format!(
+                "{} · 保存进度失败 {e}",
+                run.summary(result, "请核对")
+            )));
+        }
+        Ok(run.summary(result, hint))
     }
 }
 struct Checkpoint<'a> {

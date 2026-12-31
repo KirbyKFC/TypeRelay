@@ -1,0 +1,222 @@
+<!doctype html><title>RX47</title>
+<style>body{font:16px system-ui;margin:5%}#t{padding:22px;border:2px dashed;cursor:pointer}#t:focus{background:#cef}button{padding:7px}pre{white-space:pre-wrap;word-break:break-all}</style>
+<fieldset id=g disabled>
+Load progress <input type=file id=f>
+<p id=t tabindex=0>Base47 - Click to receive/resume</p>
+<button id=c>Count + tail</button>
+<button id=v>Verify</button>
+<button id=b>Save progress</button>
+<button id=z>Reset</button>
+</fieldset>
+<pre id=r>NOT READY - Open locally in Chrome/Edge</pre>
+<div id=o hidden>
+<button id=x></button><select id=p></select>
+<textarea id=y readonly spellcheck=false rows=10 style="width:100%"></textarea>
+</div>
+<a id=d></a>
+<script>
+(()=>{
+  let [panel,count,verify,backup,reset,group,file,status,download,preview,copy,box,page] =
+    [...'tcvbzgfrdoxyp'].map(id=>document.getElementById(id));
+  let alphabet="0123456789abcdefghijklmnopqrstuvwxyz`-=[]\\;',./";
+  let Bytes=Uint8Array, encoder=new TextEncoder, decoder=new TextDecoder, urls=URL;
+  let hash=async data=>Array.from(new Bytes(await crypto.subtle.digest('SHA-256',
+    typeof data=='string'?encoder.encode(data):data)),b=>b.toString(16).padStart(2,0)).join('');
+  let buffer=new Bytes(32768);
+  let parts=[], used=0, length=0, prefix='', tail='', framed=0, busy=1, fresh=1;
+  let say=text=>status.textContent=text;
+  let clear=text=>{
+    if(download.href){
+      urls.revokeObjectURL(download.href);
+      download.removeAttribute('href');
+      download.textContent='';
+    }
+    if(!preview.hidden){
+      box.value='';
+      preview.hidden=true;
+      copy.onclick=page.onchange=null;
+      page.length=0;
+    }
+    say(text||'Receiving');
+    fresh=text;
+  };
+
+  // Cache enough for a plain Count. Check for markers across chunk boundaries.
+  let append=text=>{
+    parts.push(text);
+    length+=text.length;
+    if(prefix.length<18)prefix=(prefix+text).slice(0,18);
+    tail+=text;
+    if(tail.includes('zzzx'))framed=1;
+    tail=tail.slice(-32);
+  };
+  let flush=()=>{
+    if(used)append(decoder.decode(buffer.subarray(0,used)));
+    used=0;
+  };
+
+  let insert=text=>{
+    if(text){if(fresh)clear();flush();append(text)}
+  };
+  panel.onkeydown=e=>{
+    if(busy||e.ctrlKey||e.altKey||e.metaKey||e.isComposing||!e.cancelable)return;
+    let k=e.key;
+    if(k.length==1){
+      if(fresh)clear();
+      let code=k.charCodeAt();
+      if(code<128){buffer[used++]=code;if(used==32768)flush()}
+      else insert(k);
+    }else if(k!='Enter'&&k!='Backspace')return;
+    e.preventDefault();
+  };
+  panel.onpaste=e=>{
+    if(!busy&&e.cancelable&&e.clipboardData){
+      e.preventDefault();
+      insert(e.clipboardData.getData('text/plain').trim());
+    }
+  };
+  window.onbeforeunload=e=>{if((used||length)&&!download.href){e.preventDefault();e.returnValue=''}};
+  reset.onclick=()=>{
+    if((used||length)&&!confirm('Discard data?'))return;
+    parts=[];length=used=framed=0;prefix=tail='';
+    clear('Ready');panel.focus();
+  };
+  file.onchange=()=>{
+    let f=file.files[0];file.value='';
+    if(f)return used||length?alert('Reset first'):inspect(0,f);
+  };
+  count.onclick=()=>inspect();
+  verify.onclick=()=>inspect(1);
+  backup.onclick=()=>inspect(2);
+
+  // Decode only a fully verified TypeRelay gzip packet. Limit actual bytes
+  // instead of trusting the gzip trailer. Retain the original line endings for copy.
+  async function show(blob){
+    if(!window.DecompressionStream)return 'Save .gz or update Chrome/Edge';
+    let reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    let utf=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}), text='', size=0;
+    try {
+      for(;;){
+        let {value,done}=await reader.read();
+        if(done)break;
+        if((size+=value.length)>16777216)throw 'Text exceeds 16 MiB';
+        text+=utf.decode(value,{stream:true});
+      }
+      text+=utf.decode();
+    }finally{reader.cancel().catch(()=>{})}
+    if(!size||text.includes('\0'))throw 'Invalid text';
+    // Bounded layout cost even for multi-megabyte single lines. Avoid splitting
+    // a UTF-16 surrogate pair or a CRLF at a page boundary.
+    let pages=[];
+    for(let i=0;i<text.length;){
+      let end=i+65536;
+      if(/[\r\ud800-\udbff]/.test(text[end-1]))end--;
+      pages.push(text.slice(i,end));
+      i=end;
+    }
+    let n=pages.length;
+    page.hidden=n==1;
+    pages.forEach((_,i)=>page.add(new Option('Page '+(i+1)+'/'+n)));
+    page.onchange=()=>box.value=pages[page.selectedIndex];
+    page.onchange();
+    preview.hidden=false;
+    copy.textContent='Copy all';
+    copy.onclick=async function write(){
+      try{
+        await navigator.clipboard.writeText(text);
+      }catch{
+        if(copy.onclick!=write)return;
+        box.focus();box.select();
+        copy.textContent=n==1?'Press Ctrl+C':'Ctrl+C per page';
+        box.oncopy=e=>{e.clipboardData.setData('text/plain',text);e.preventDefault()};
+        try{if(!document.execCommand('copy'))return}catch{return}finally{box.oncopy=null}
+      }
+      if(copy.onclick==write)copy.textContent='Copied';
+    };
+    return size+' UTF-8 bytes';
+  }
+
+  async function inspect(mode,source){
+    busy=group.disabled=true;
+    let info='';
+    try {
+      if(source)insert((await source.text()).trim());
+      flush();
+      info=length+' received\nTail: '+tail+'\n';
+      if(mode==2){
+        if(length){
+          let link=document.createElement('a');
+          link.href=urls.createObjectURL(new Blob(parts));
+          link.download='rx-'+length+'.txt';
+          link.click();
+          setTimeout(()=>urls.revokeObjectURL(link.href),60000);
+        }
+        fresh=1;
+      }else clear('Checking...');
+      let s=mode==2||!mode&&!framed?prefix:parts.join('');
+      if(framed&&mode!=2){
+        let blocks=[],missing=[];
+        let tag,total,ok=0;
+        for(let frame of s.split('zzzx').slice(1)){
+          let [header,size,key,id]=/^(\d{10})(\d{6})([a-f\d]{10})/.exec(frame)||[];
+          let index=+key, width=Math.min(4096,size-4096*(index-1));
+          let part=frame.slice(42,42+width);
+          if(!index||size<148||size>4095995904||width<1||part.length!=width||
+            (await hash(header+part)).slice(0,16)!=frame.slice(26,42))continue;
+          if(tag&&(id!=tag||total!=size))throw 'Mixed files';
+          tag=id;total=size;
+          if(!blocks[index])ok++;
+          blocks[index]=part;
+        }
+        if(!tag)throw 'No blocks. Retry slower.';
+        let end=Math.ceil(total/4096);
+        info+='Blocks OK: '+ok+' / '+end+'\n';
+        for(let i=1;i<=end;i++)if(!blocks[i]){
+          let first=i;
+          while(i<end&&!blocks[i+1])i++;
+          missing.push(i==first?i:first+'-'+i);
+        }
+        if(missing.length)return say(info+'Append blocks\nRepair: '+tag+':'+missing);
+        s=blocks.join('');
+      }
+      let [,bytes,namesize]=/^b471(\d{10})(\d{4})/.exec(s)||[];
+      let h=82+2*namesize,body=h+64,expected=body+Math.ceil(bytes*1.5),left=expected-length;
+      if(!framed&&bytes)info+=expected+' expected, '+(left<0?-left+' extra':left+' remaining')+'\n';
+      if(mode!=1)return say(info+'Verify for SHA-256');
+      let want=s.slice(18,82);
+      if(!+namesize||!/^[a-f\d]{64}$/.test(want))throw 'Bad header';
+      if(await hash(s.slice(0,h))!=s.slice(h,body))throw 'Header SHA-256 mismatch';
+      let name=decodeURIComponent(s.slice(82,h).replace(/../g,'%$&'));
+      if(!name||/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(name))throw 'Bad file name';
+      if(s.length!=expected)throw 'Length '+s.length+' / '+expected;
+      let out=new Bytes(+bytes);
+      let j=0;
+      for(let i=body;i<expected;){
+        let value=0,k=Math.min(3,expected-i);
+        for(let a=0;a<k;a++){
+          let digit=alphabet.indexOf(s[i++]);
+          if(digit<0)throw 'Bad char #'+(i-body);
+          value=value*47+digit;
+        }
+        if(value>(k==3?65535:255))throw 'Bad group #'+(i-body-k+1);
+        if(k==3)out[j++]=value>>8;
+        out[j++]=value;
+      }
+      let got=await hash(out);
+      if(got!=want)throw 'SHA-256 mismatch\nExpected '+want+'\nReceived '+got;
+      let blob=new Blob([out]);
+      if(name=='TypeRelay.txt.gz'&&out[0]==31&&out[1]==139&&out[2]==8&&out[3]==16&&
+          decoder.decode(out.subarray(10,14))=='TR1\0')
+        info+=await show(blob)+'\n';
+      download.href=urls.createObjectURL(blob);
+      download.download=name;
+      download.textContent='Save '+name;
+      say(info+'PASS '+name+' '+j+' bytes\nSHA-256 '+got);
+    } catch(e){say(info+'FAIL '+e)}
+    finally{busy=group.disabled=false;if(!mode)panel.focus()}
+  };
+  if(crypto.subtle&&new Set(alphabet).size==47&&alphabet.length==47){
+    busy=group.disabled=false;say('Ready - manual count');
+  };
+})();
+</script>

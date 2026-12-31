@@ -36,6 +36,7 @@ use windows_sys::{
 use worker::{Job, Notice, Task};
 
 const TRAY: u32 = WM_APP + 1;
+const APP_ICON: *const u16 = 101 as _; // MAKEINTRESOURCEW, see TypeRelay.rc
 const PANEL_CLASS: *const u16 = w!("TypeRelayPanel");
 const MAIN_CLASS: *const u16 = w!("TypeRelayMain");
 const TITLE: *const u16 = w!("TypeRelay · 键入助手");
@@ -116,14 +117,14 @@ impl App {
         }
     }
     fn hint(&self) {
-        set(
-            self.ctrl(ENTRY_HINT),
-            if self.flag(FRAMES) {
-                "补传码填在下方，例如 标签:1,3-4"
-            } else {
-                "续传时在下方填写 实收数:末尾 8–32 个字符"
-            },
-        );
+        let (file, text, hint) = if self.flag(FRAMES) {
+            ("补传文件", "补传压缩文本", "补传码示例  标签:1,3-4")
+        } else {
+            ("续传文件", "续传压缩文本", "断点  实收数:末尾 8–32 个字符")
+        };
+        set(self.ctrl(RESUME), file);
+        set(self.ctrl(RESUME_TEXT), text);
+        set(self.ctrl(ENTRY_HINT), hint);
     }
     fn edit(&self, s: &str) {
         set(self.ctrl(EDIT), &text::crlf(s));
@@ -172,7 +173,7 @@ impl App {
         ini.save(&self.path)
     }
     fn enable(&self, busy: bool) {
-        for id in CLIP..=LIMIT {
+        for id in (CLIP..=LIMIT).chain([COMPRESS, RESUME_TEXT]) {
             if id != COUNT {
                 unsafe {
                     EnableWindow(self.ctrl(id), (!busy) as i32);
@@ -204,6 +205,7 @@ impl App {
         let status = match &task {
             Task::File { .. } => "正在计算 SHA-256 并核对传输范围…",
             Task::Load(_) => "正在读取文本…",
+            Task::Compressed { .. } => "正在压缩文本并核对传输范围…",
             _ => "正在准备文本…",
         };
         let thread = thread::Builder::new()
@@ -345,17 +347,23 @@ impl App {
                     self.start(Task::Load(path))?
                 }
             }
-            FILE | RESUME => {
-                let entry = if id == RESUME {
+            FILE | RESUME | COMPRESS | RESUME_TEXT => {
+                let entry = if matches!(id, RESUME | RESUME_TEXT) {
                     let value = get(self.ctrl(ENTRY));
                     if value.is_empty() {
-                        return Err(invalid("请在续传按钮右侧填写接收页的断点或补传码"));
+                        return Err(invalid("请在右侧填写接收页的断点或补传码"));
                     }
                     Some(value)
                 } else {
                     None
                 };
-                if let Some(path) = choose(self.main, &self.dir, "选择发送的原始文件") {
+                if matches!(id, COMPRESS | RESUME_TEXT) {
+                    self.start(Task::Compressed {
+                        value: get(self.ctrl(EDIT)),
+                        entry,
+                    })?
+                } else if let Some(path) = choose(self.main, &self.dir, "选择发送的原始文件")
+                {
                     self.start(Task::File { path, entry })?
                 }
             }
@@ -433,7 +441,10 @@ fn windows() -> Result<()> {
     let cfg = Settings::read(&Ini::load(&path)?);
     unsafe {
         let instance = GetModuleHandleW(null());
-        let icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        let mut icon = LoadIconW(instance, APP_ICON);
+        if icon.is_null() {
+            icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
         for name in [MAIN_CLASS, PANEL_CLASS] {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(proc),
@@ -504,12 +515,28 @@ fn windows() -> Result<()> {
             w!("Microsoft YaHei UI"),
         );
         layout(main, panel, &cfg, font);
+        // Use the small frame directly for the caption and notification area.
+        let small_icon = LoadImageW(
+            instance,
+            APP_ICON,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            0,
+        );
+        if !small_icon.is_null() {
+            send(main, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+        }
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: main,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            hIcon: icon,
+            hIcon: if small_icon.is_null() {
+                icon
+            } else {
+                small_icon
+            },
             uCallbackMessage: TRAY,
             ..Default::default()
         };
@@ -561,6 +588,9 @@ fn windows() -> Result<()> {
         Shell_NotifyIconW(NIM_DELETE, &data);
         DestroyWindow(panel);
         DestroyWindow(main);
+        if !small_icon.is_null() {
+            DestroyIcon(small_icon);
+        }
         DeleteObject(font);
         saved
     }

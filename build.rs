@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=TypeRelay.ico");
     println!("cargo:rerun-if-changed=TypeRelay.manifest");
     println!("cargo:rerun-if-changed=TypeRelay.rc");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
