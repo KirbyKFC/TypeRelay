@@ -318,7 +318,7 @@ pub fn layout(main: HWND, panel: HWND, cfg: &Settings, font: HFONT) {
     l.number(LIMIT, cfg.threshold, 574, 448, 88);
     l.label("字需确认", 680, 451, 80);
     l.label(
-        "请选美式英文、关闭 Caps Lock。倒计时内点进目标窗口。Ctrl+Alt+V 读取并发送，Esc 停止。",
+        "扫描码建议用英文半角和美式键位，请关闭 Caps Lock。Ctrl+Alt+V 读取并发送，Esc 停止。",
         20,
         493,
         743,

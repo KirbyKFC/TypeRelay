@@ -107,6 +107,10 @@ impl Job {
                 last = Some((seconds, held));
                 let msg = if held {
                     "请松开快捷键或鼠标".into()
+                } else if scan {
+                    format!(
+                        "{seconds} 秒后开始 · 请点击{target} · 建议使用英文半角、美式键位 · Esc 取消"
+                    )
                 } else {
                     format!("{seconds} 秒后开始 · 请点击{target} · Esc 取消")
                 };
@@ -258,7 +262,7 @@ impl Job {
             )
         };
         self.confirm(format!(
-            "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符，末尾自动发送 End 键校验\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
+            "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符，末尾自动发送 End 键校验\n建议两端使用英文半角和美式键位，请关闭 Caps Lock。\n\n开始倒计时吗？",
             packet.sha(), plan.count()
         ))?;
         let mut run = self.begin(plan.count(), true, plan.start(), "网页接收区")?;

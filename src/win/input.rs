@@ -5,11 +5,26 @@ use typerelay::{
     invalid,
     pacing::{Control, submitted},
     protocol::ALPHABET,
+    text::{SHIFTED, US_CODES},
 };
 use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::GetCurrentProcessId,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+// Scan codes describe physical keys. The local input language does not
+// determine which layout or IME the remote desktop will use.
+static SCAN_KEYS: [(u16, bool); 128] = {
+    let mut keys = [(0, false); 128];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        keys[ALPHABET[i] as usize] = (US_CODES[i] as u16, false);
+        keys[SHIFTED[i] as usize] = (US_CODES[i] as u16, true);
+        i += 1;
+    }
+    keys[b' ' as usize] = (0x39, false);
+    keys
 };
 
 fn down(key: u16) -> bool {
@@ -33,9 +48,7 @@ pub struct Target {
     hwnd: HWND,
     thread: u32,
     pid: u32,
-    layout: HKL,
     scan: bool,
-    keys: [(u16, bool); 128],
 }
 impl Target {
     pub fn capture(scan: bool) -> Result<Self> {
@@ -45,39 +58,11 @@ impl Target {
         if hwnd.is_null() || thread == 0 || pid == unsafe { GetCurrentProcessId() } {
             return Err(invalid("没有可用的外部目标，请在倒计时期间选中接收窗口"));
         }
-        let layout = unsafe { GetKeyboardLayout(thread) };
-        let mut keys = [(0, false); 128];
-        if scan {
-            if layout.is_null() || layout as usize & 0xffff != 0x0409 {
-                return Err(invalid("目标窗口请切换至美式英文键盘"));
-            }
-            // Derive both levels from the same physical key. Looking up shifted
-            // symbols independently may pick an ISO OEM key or a dead key.
-            for ((&base, &shifted), expected) in ALPHABET
-                .iter()
-                .zip(typerelay::text::SHIFTED)
-                .zip(typerelay::text::US_CODES)
-            {
-                let vk = unsafe { VkKeyScanExW(base as u16, layout) };
-                if !(0..=255).contains(&vk) {
-                    return Err(invalid("Base47 需要无 Shift 的美式英文布局"));
-                }
-                let code = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, layout) };
-                if code != expected as u32 {
-                    return Err(invalid("目标布局与美式英文扫描码不匹配"));
-                }
-                keys[base as usize] = (code as u16, false);
-                keys[shifted as usize] = (code as u16, true);
-            }
-            keys[b' ' as usize] = (0x39, false);
-        }
         Ok(Self {
             hwnd,
             thread,
             pid,
-            layout,
             scan,
-            keys,
         })
     }
     pub fn check(&self, c: &Control) -> Result<()> {
@@ -91,9 +76,6 @@ impl Target {
         };
         c.check(focused)?;
         if self.scan {
-            if unsafe { GetKeyboardLayout(self.thread) } != self.layout {
-                return Err(invalid("目标键盘布局已改变，请重新核对"));
-            }
             // Refresh this thread's keyboard state before reading toggle bits.
             let mut msg = MSG::default();
             unsafe {
@@ -150,7 +132,7 @@ impl Keyboard {
     }
     pub fn batch(&mut self, bytes: &[u8], c: &Control, position: &mut usize) -> Result<()> {
         for (&b, pair) in bytes.iter().zip(self.pairs.as_chunks_mut::<2>().0) {
-            let (code, shift) = self.target.keys[b as usize];
+            let (code, shift) = SCAN_KEYS[b as usize];
             if code == 0 || shift {
                 return Err(invalid("无效的批量扫描码"));
             }
@@ -197,7 +179,7 @@ impl Keyboard {
         let (code, shift) = match ch {
             '\n' => (0x1c, shift_enter),
             '\t' => (0x0f, false),
-            ' '..='~' if self.target.scan => self.target.keys[ch as usize],
+            ' '..='~' if self.target.scan => SCAN_KEYS[ch as usize],
             _ => {
                 for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
                     self.target.check(c)?;
