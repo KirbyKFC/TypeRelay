@@ -66,6 +66,9 @@ Load progress <input type=file id=f>
       let code=k.charCodeAt();
       if(code<128){buffer[used++]=code;if(used==32768)flush()}
       else insert(k);
+    }else if(k=='End'){
+      // End is outside Base47. It never enters the buffer, count or resume tail.
+      if(!e.repeat&&(used||length)&&!download.href)inspect(1);
     }else if(k!='Enter'&&k!='Backspace')return;
     e.preventDefault();
   };
@@ -92,7 +95,7 @@ Load progress <input type=file id=f>
   // Decode only a fully verified TypeRelay gzip packet. Limit actual bytes
   // instead of trusting the gzip trailer. Retain the original line endings for copy.
   async function show(blob){
-    if(!window.DecompressionStream)return 'Save .gz or update Chrome/Edge';
+    if(!window.DecompressionStream)throw 'Use current Chrome/Edge to unpack text';
     let reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
     let utf=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}), text='', size=0;
     try {
@@ -133,7 +136,8 @@ Load progress <input type=file id=f>
       }
       if(copy.onclick==write)copy.textContent='Copied';
     };
-    return size+' UTF-8 bytes';
+    // Use the complete decoded string, not the current textarea page (which normalizes CRLF).
+    return new Blob([text],{type:'text/plain;charset=utf-8'});
   }
 
   async function inspect(mode,source){
@@ -204,14 +208,18 @@ Load progress <input type=file id=f>
       }
       let got=await hash(out);
       if(got!=want)throw 'SHA-256 mismatch\nExpected '+want+'\nReceived '+got;
-      let blob=new Blob([out]);
+      let blob=new Blob([out]), units=' bytes', digest='SHA-256 ';
       if(name=='TypeRelay.txt.gz'&&out[0]==31&&out[1]==139&&out[2]==8&&out[3]==16&&
-          decoder.decode(out.subarray(10,14))=='TR1\0')
-        info+=await show(blob)+'\n';
+          decoder.decode(out.subarray(10,14))=='TR1\0'){
+        blob=await show(blob);
+        name='TypeRelay.txt';
+        units=' UTF-8 bytes';
+        digest='SHA-256 (gzip) ';
+      }
       download.href=urls.createObjectURL(blob);
       download.download=name;
       download.textContent='Save '+name;
-      say(info+'PASS '+name+' '+j+' bytes\nSHA-256 '+got);
+      say(info+'PASS '+name+' '+blob.size+units+'\n'+digest+got);
     } catch(e){say(info+'FAIL '+e)}
     finally{busy=group.disabled=false;if(!mode)panel.focus()}
   };

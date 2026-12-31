@@ -33,7 +33,7 @@ use windows_sys::{
     },
     core::w,
 };
-use worker::{Job, Notice, Task};
+use worker::{Job, Notice, Prompt, Task};
 
 const TRAY: u32 = WM_APP + 1;
 const APP_ICON: *const u16 = 101 as _; // MAKEINTRESOURCEW, see TypeRelay.rc
@@ -256,14 +256,32 @@ impl App {
         while let Some(active) = &self.active {
             match active.rx.try_recv() {
                 Ok(Notice::Confirm(msg, reply)) => {
-                    let yes = unsafe {
-                        MessageBoxW(
-                            self.main,
-                            wide(&msg).as_ptr(),
-                            TITLE,
-                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                        )
-                    } == IDYES;
+                    let yes = match msg {
+                        Prompt::Confirm(message) => unsafe {
+                            MessageBoxW(
+                                self.main,
+                                wide(&message).as_ptr(),
+                                TITLE,
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                            ) == IDYES
+                        },
+                        Prompt::Unicode(count) => {
+                            // Let the modal dialog handle Escape before the countdown.
+                            unsafe {
+                                UnregisterHotKey(self.main, 2);
+                            }
+                            let proceed = confirm_unicode(self.main, count);
+                            unsafe {
+                                RegisterHotKey(self.main, 2, MOD_NOREPEAT, VK_ESCAPE as u32);
+                                if !proceed
+                                    && (IsWindowVisible(self.main) == 0 || IsIconic(self.main) != 0)
+                                {
+                                    ShowWindow(self.main, SW_RESTORE);
+                                }
+                            }
+                            proceed
+                        }
+                    };
                     let _ = reply.send(yes);
                 }
                 Ok(Notice::Loaded(text)) => self.edit(&text),

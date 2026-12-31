@@ -102,6 +102,12 @@ pub fn prepare(s: &str, newline: usize, spaces: bool) -> String {
     text
 }
 
+/// Check the prepared text against the keys handled by Keyboard::character.
+pub fn needs_unicode(text: &str) -> bool {
+    text.bytes()
+        .any(|b| !matches!(b, b' '..=b'~' | b'\n' | b'\t'))
+}
+
 // In protocol alphabet order. Physical set-1 positions also distinguish US from alternative layouts.
 pub const SHIFTED: &[u8; 47] = b")!@#$%^&*(ABCDEFGHIJKLMNOPQRSTUVWXYZ~_+{}|:\"<>?";
 pub const US_CODES: [u8; 47] = [

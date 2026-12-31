@@ -34,8 +34,12 @@ pub enum Task {
     },
     Load(PathBuf),
 }
+pub enum Prompt {
+    Confirm(String),
+    Unicode(usize),
+}
 pub enum Notice {
-    Confirm(String, Sender<bool>),
+    Confirm(Prompt, Sender<bool>),
     Loaded(String),
     Countdown(String),
     Status(String),
@@ -54,7 +58,7 @@ impl Job {
             .unwrap_or_else(|e| format!("已停止 · {e}"));
         let _ = self.tx.send(Notice::Done(result));
     }
-    fn confirm(&self, msg: String) -> Result<()> {
+    fn confirm(&self, msg: Prompt) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Notice::Confirm(msg, tx))
@@ -146,10 +150,12 @@ impl Job {
                 if count == 0 {
                     return Err(invalid("没有可输入的文本"));
                 }
-                if cfg.confirm && count > cfg.threshold as usize {
-                    self.confirm(format!(
+                if text::needs_unicode(&value) {
+                    self.confirm(Prompt::Unicode(count))?;
+                } else if cfg.confirm && count > cfg.threshold as usize {
+                    self.confirm(Prompt::Confirm(format!(
                         "即将输入 {count} 个字符。请确认目标可以接收这些内容。"
-                    ))?
+                    )))?
                 }
                 let mut run = self.begin(count, cfg.scan, 0)?;
                 let mut fallback = false;
@@ -220,18 +226,18 @@ impl Job {
                     "压缩文本 · UTF-8 {bytes} 字节 → gzip {} 字节\n请使用新版 rx47.html，原样保留换行和 Tab。",
                     packet.bytes()
                 ),
-                "接收页点 Verify 解压，再点 Copy all 复制",
+                "核对 PASS 后复制或保存 TXT，未校验请点 Verify",
             )
         } else {
             (
                 format!("{}  ·  {} 字节", packet.name(), packet.bytes()),
-                "请点 Verify 并核对文件名与 SHA-256",
+                "核对文件名与 SHA-256，未校验请点 Verify",
             )
         };
-        self.confirm(format!(
-            "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
+        self.confirm(Prompt::Confirm(format!(
+            "{description}\nSHA-256\n{}\n\n{mode}\n扫描码 · 本次发送 {} 个字符，末尾自动发送 End 键校验\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",
             packet.sha(), plan.count()
-        ))?;
+        )))?;
         let mut run = self.begin(plan.count(), true, plan.start())?;
         let key = packet.key().to_owned();
         let mut save = Checkpoint {
@@ -248,6 +254,13 @@ impl Job {
                 run.summary(result, "请核对")
             )));
         }
+        // Only a complete transfer gets a terminator. Keep the marker outside the
+        // byte stream and checkpoint so that old receivers can still resume.
+        let hint = if result.is_ok() && run.position == run.total && run.end_packet().is_err() {
+            "结束键发送失败，请在接收页手动点 Verify"
+        } else {
+            hint
+        };
         Ok(run.summary(result, hint))
     }
 }
@@ -380,6 +393,11 @@ impl Run<'_> {
         }
         Ok(())
     }
+    fn end_packet(&mut self) -> Result<()> {
+        self.ready(true)?;
+        self.keyboard.end_packet(&self.job.control)
+    }
+
     fn summary(&self, result: Result<()>, hint: &str) -> String {
         let avg = self.position as f64 / self.start.elapsed().as_secs_f64().max(0.001);
         let message = match result {

@@ -173,6 +173,15 @@ impl Keyboard {
         Ok(())
     }
 
+    /// Dedicated End (E0 4F), separate from the Base47 payload and keypad 1.
+    pub fn end_packet(&self, c: &Control) -> Result<()> {
+        self.target.check(c)?;
+        if modifiers() {
+            return Err(invalid("检测到修饰键，已跳过结束键"));
+        }
+        pair(0x4f, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
+    }
+
     pub fn character(
         &self,
         ch: char,

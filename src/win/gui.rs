@@ -46,6 +46,55 @@ pub const ENTRY_HINT: i32 = 134;
 pub const COMPRESS: i32 = 135;
 pub const RESUME_TEXT: i32 = 136;
 
+pub fn confirm_unicode(parent: HWND, count: usize) -> bool {
+    use windows_sys::Win32::UI::Controls::{
+        TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON,
+        TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
+    };
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCONTINUE,
+            pszButtonText: w!("继续"),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: w!("关闭"),
+        },
+    ];
+    let body = wide(&format!(
+        "这 {count} 个字符中含有中文或其他特殊字符。继续时将尝试使用 Unicode 输入，远程桌面可能丢字或乱码。\n\n建议关闭后改用“压缩发送文本”，原文会保留。"
+    ));
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: parent,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: TITLE,
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: w!("美式键盘扫描码无法输入部分字符"),
+        pszContent: body.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL,
+        ..Default::default()
+    };
+    let mut choice = IDCANCEL;
+    // All text and button storage lives until the modal dialog returns.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut choice, null_mut(), null_mut()) };
+    if hr < 0 {
+        return unsafe {
+            MessageBoxW(
+                parent,
+                body.as_ptr(),
+                TITLE,
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        } == IDOK;
+    }
+    choice == IDCONTINUE
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
