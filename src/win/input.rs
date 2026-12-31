@@ -8,7 +8,7 @@ use typerelay::{
     text::{SHIFTED, US_CODES},
 };
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT},
     System::Threading::GetCurrentProcessId,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -46,9 +46,24 @@ pub fn cancelled(c: &Control) -> Result<()> {
 }
 pub struct Target {
     hwnd: HWND,
+    focus: HWND,
     thread: u32,
     pid: u32,
     scan: bool,
+}
+// GetForegroundWindow alone can still report the previous top-level window
+// during activation. Check the input queue and the focused control as well.
+fn focused_control(hwnd: HWND, thread: u32) -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as _,
+        ..Default::default()
+    };
+    let ok = unsafe { GetGUIThreadInfo(thread, &mut info) };
+    (ok != 0
+        && info.hwndActive == hwnd
+        && !info.hwndFocus.is_null()
+        && info.hwndMenuOwner.is_null())
+    .then_some(info.hwndFocus)
 }
 impl Target {
     pub fn capture(scan: bool) -> Result<Self> {
@@ -60,21 +75,72 @@ impl Target {
         }
         Ok(Self {
             hwnd,
+            focus: focused_control(hwnd, thread)
+                .ok_or_else(|| invalid("请在倒计时内选中接收区或文本框"))?,
             thread,
             pid,
             scan,
         })
     }
-    pub fn check(&self, c: &Control) -> Result<()> {
+    /// Never rebind to whichever application happens to be in front after a pause.
+    pub fn focused(&self, c: &Control) -> Result<bool> {
         cancelled(c)?;
         let mut pid = 0;
-        let focused = unsafe {
-            GetForegroundWindow() == self.hwnd
-                && IsWindow(self.hwnd) != 0
-                && GetWindowThreadProcessId(self.hwnd, &mut pid) == self.thread
-                && pid == self.pid
+        unsafe {
+            if IsWindow(self.hwnd) == 0
+                || IsWindow(self.focus) == 0
+                || GetWindowThreadProcessId(self.hwnd, &mut pid) != self.thread
+                || pid != self.pid
+            {
+                return Err(invalid("原目标已关闭，已停止"));
+            }
+            // A mouse-down or an Alt+Tab can precede the activation change.
+            // Keep the non-activating controller usable while the target has focus.
+            if down(VK_LBUTTON) || down(VK_RBUTTON) {
+                let mut pt = POINT::default();
+                let mut owner = 0;
+                if GetCursorPos(&mut pt) == 0 {
+                    return Ok(false);
+                }
+                GetWindowThreadProcessId(WindowFromPoint(pt), &mut owner);
+                if owner != GetCurrentProcessId() {
+                    return Ok(false);
+                }
+            }
+            Ok(IsIconic(self.hwnd) == 0
+                && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                    .into_iter()
+                    .any(down)
+                && focused_control(self.hwnd, self.thread) == Some(self.focus)
+                && GetForegroundWindow() == self.hwnd
+                && focused_control(self.hwnd, 0) == Some(self.focus))
+        }
+    }
+    // A thread in the middle of activating another window can still report the
+    // old focus until it pumps messages. Synchronize before each input unit, then
+    // re-read focus. WM_NULL carries no data and never performs the input itself.
+    fn synchronize(&self, c: &Control) -> Result<()> {
+        cancelled(c)?;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                self.hwnd,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                150,
+                null_mut(),
+            )
         };
-        c.check(focused)?;
+        if ok == 0 {
+            c.paused.store(true, SeqCst);
+        }
+        if c.paused.load(SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        Ok(())
+    }
+    pub fn check(&self, c: &Control) -> Result<()> {
         if self.scan {
             // Refresh this thread's keyboard state before reading toggle bits.
             let mut msg = MSG::default();
@@ -84,6 +150,12 @@ impl Target {
             if down(VK_CAPITAL) || unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0 {
                 return Err(invalid("请关闭 Caps Lock 后核对进度"));
             }
+        }
+        // Check *after* refreshing the message queue, immediately before
+        // committing input. Do not retry a character that's already committed.
+        if !self.focused(c)? {
+            c.paused.store(true, SeqCst);
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }
         Ok(())
     }
@@ -139,10 +211,11 @@ impl Keyboard {
             pair[0].Anonymous.ki.wScan = code;
             pair[1].Anonymous.ki.wScan = code;
         }
-        self.target.check(c)?;
-        if modifiers() {
-            return Err(invalid("检测到修饰键，请核对进度"));
+        self.target.synchronize(c)?;
+        if down(VK_SHIFT) {
+            return Err(invalid("检测到 Shift，请核对进度"));
         }
+        self.target.check(c)?;
         let sent = submit(&self.pairs[..bytes.len() * 2]);
         let (done, release) = submitted(bytes.len(), sent);
         *position += done;
@@ -157,10 +230,11 @@ impl Keyboard {
 
     /// Dedicated End (E0 4F), separate from the Base47 payload and keypad 1.
     pub fn end_packet(&self, c: &Control) -> Result<()> {
-        self.target.check(c)?;
-        if modifiers() {
-            return Err(invalid("检测到修饰键，已跳过结束键"));
+        self.target.synchronize(c)?;
+        if down(VK_SHIFT) {
+            return Err(invalid("检测到 Shift，已跳过结束键"));
         }
+        self.target.check(c)?;
         pair(0x4f, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
     }
 
@@ -172,17 +246,23 @@ impl Keyboard {
         timer: &Timer,
         c: &Control,
     ) -> Result<bool> {
-        self.target.check(c)?;
-        if modifiers() {
-            return Err(invalid("检测到修饰键，请核对进度"));
+        self.target.synchronize(c)?;
+        if down(VK_SHIFT) {
+            return Err(invalid("检测到 Shift，请核对进度"));
         }
         let (code, shift) = match ch {
             '\n' => (0x1c, shift_enter),
             '\t' => (0x0f, false),
             ' '..='~' if self.target.scan => SCAN_KEYS[ch as usize],
             _ => {
-                for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
-                    self.target.check(c)?;
+                for (i, &unit) in ch.encode_utf16(&mut [0; 2]).iter().enumerate() {
+                    if let Err(e) = self.target.check(c) {
+                        return Err(if i == 0 {
+                            e
+                        } else {
+                            invalid("Unicode 字符只发送了一部分，请核对")
+                        });
+                    }
                     pair(unit, KEYEVENTF_UNICODE)?;
                 }
                 return Ok(self.target.scan);
@@ -203,6 +283,7 @@ impl Keyboard {
             }
         };
         let modifier = if shift {
+            self.target.check(c)?;
             Some(Held::press(0x2a)?)
         } else {
             None
@@ -214,7 +295,12 @@ impl Keyboard {
         pair(code, KEYEVENTF_SCANCODE)?;
         if let Some(shift) = modifier {
             if shift_ticks != 0 {
-                wait()?
+                // The key is committed. Losing focus here must not duplicate it.
+                if let Err(e) = wait()
+                    && e.kind() != std::io::ErrorKind::WouldBlock
+                {
+                    return Err(e);
+                }
             }
             shift.release()?;
         }

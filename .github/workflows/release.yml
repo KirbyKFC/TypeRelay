@@ -42,9 +42,11 @@ jobs:
           oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
           [[ $COMMIT =~ $oid && $BLOB =~ $oid ]]
           gh api "repos/$REPO/releases/$RELEASE_ID" > draft.json
-          jq -e '.draft and (.prerelease | not)' draft.json
           tag=$(jq -r '.tag_name' draft.json)
-          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          rc=false
+          if [[ $tag == *-rc.* ]]; then rc=true; fi
+          jq -e --argjson rc "$rc" '.draft and .prerelease == $rc' draft.json
           [[ $(gh api "repos/$REPO/commits/$tag" --jq .sha) == "$COMMIT" ]]
           file="TypeRelay-${tag#v}-windows-x64.zip"
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/git/blobs/$BLOB" > "$file"
@@ -65,7 +67,7 @@ jobs:
             fi
           done
           gh api "$api/$RELEASE_ID" > ready.json
-          jq -e --slurpfile old draft.json '.draft and (.prerelease | not) and
+          jq -e --slurpfile old draft.json '.draft and (.prerelease == $old[0].prerelease) and
             .tag_name == $old[0].tag_name and .body == $old[0].body and
             (.assets | length == 2)' ready.json
           for asset in "$FILE" "$FILE.sha256"; do
@@ -73,4 +75,8 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "$api/assets/$id" | cmp - "$asset"
           done
           [[ $(gh api "repos/$REPO/commits/$TAG" --jq .sha) == "$COMMIT" ]]
-          gh api --method PATCH "$api/$RELEASE_ID" -F draft=false --jq .html_url
+          publish=(-F draft=false)
+          if [[ $TAG == *-rc.* ]]; then
+            publish+=(-F prerelease=true -f make_latest=false)
+          fi
+          gh api --method PATCH "$api/$RELEASE_ID" "${publish[@]}" --jq .html_url

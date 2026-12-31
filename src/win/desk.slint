@@ -1,0 +1,335 @@
+import { TextEdit, LineEdit, CheckBox, ComboBox, ScrollView, AboutSlint, Palette } from "std-widgets.slint";
+
+export struct Item {
+    key: int, heading: string, detail: string, badge: string, pinned: bool, kind: int,
+}
+
+component Label inherits Text {
+    color: #263653;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Note inherits Label { color: #627491; font-size: 13px; }
+component Rule inherits Rectangle { height: 1px; background: #e4eaf4; }
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <image> glyph;
+    in property <bool> has-icon: self.glyph.width > 0;
+    in property <bool> selected;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    in property <bool> rail;
+    callback pressed();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.pressed(); } }
+    height: rail ? 42px : primary ? 40px : 34px;
+    min-width: rail ? 110px : title.preferred-width + (has-icon ? 49px : 24px);
+    max-width: rail ? 160px : title.preferred-width + (has-icon ? 53px : 28px);
+    horizontal-stretch: 0;
+    opacity: enabled ? 1 : 0.42;
+    border-radius: 8px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #5689ef;
+    background: primary ? (touch.has-hover ? #1947c7 : #2353de)
+        : selected ? #e5edff : touch.has-hover ? #eef3fb : transparent;
+    HorizontalLayout {
+        padding-left: rail ? 13px : 11px; padding-right: 11px; spacing: root.has-icon ? 8px : 0px;
+        if root.has-icon: Image {
+            y:(parent.height - self.height) / 2; height: 17px; width: 17px; source: root.glyph; colorize: title.color;
+        }
+        title := Text {
+            text: root.label; overflow: elide; vertical-alignment: center;
+            horizontal-alignment: root.rail ? left : center;
+            font-size: (root.rail || root.primary) ? 15px : 14px;
+            color: root.primary ? white : root.danger ? #b02e42 : root.selected ? #2353de : #354a6c;
+            font-weight: root.primary || root.selected ? 600 : 400;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {root.pressed(); return accept;}
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {root.pressed();}
+    }
+}
+component RowLabel inherits Label { width: 114px; }
+component Num inherits LineEdit { horizontal-alignment: center; width: 94px; }
+export component Desk inherits Window {
+    title: "TypeRelay  ·  2.0.0 RC1";
+    icon: @image-url("icons/brand.svg");
+    preferred-width: 964px; preferred-height: 642px;
+    min-width: 890px; min-height: 602px;
+    background: #ffffff;
+    default-font-size: 14px;
+    init => { Palette.color-scheme = ColorScheme.light; }
+    in-out property <int> page;
+    in-out property <int> tab;
+    in-out property <int> pref-tab;
+    in-out property <string> draft;
+    in-out property <string> counts;
+    in-out property <string> path;
+    in-out property <string> file-info;
+    in-out property <string> entry;
+    in-out property <string> query;
+    in-out property <bool> compress;
+    in-out property <bool> resume-file;
+    in-out property <bool> resume-text;
+    in-out property <bool> busy;
+    in-out property <bool> paused;
+    in-out property <bool> can-undo;
+    in-out property <bool> top;
+    in-out property <bool> visible-panel;
+    in-out property <bool> frames;
+    in-out property <bool> hide-main;
+    in-out property <bool> spaces;
+    in-out property <bool> confirm;
+    in-out property <bool> private;
+    in-out property <bool> once;
+    in-out property <bool> mask;
+    in-out property <bool> auto-delay;
+    in-out property <string> rate;
+    in-out property <string> batch;
+    in-out property <string> delay;
+    in-out property <string> guard;
+    in-out property <string> auto-key;
+    in-out property <string> auto-shift;
+    in-out property <string> preview;
+    in-out property <string> threshold;
+    in-out property <string> countdown;
+    in-out property <int> timer-mode;
+    in-out property <int> input-mode;
+    in-out property <int> newline;
+    in-out property <int> encoding;
+    in-out property <string> message;
+    in-out property <string> warning;
+    in-out property <string> phrase-name;
+    in-out property <string> phrase-body;
+    in-out property <int> editing-id;
+    in-out property <[Item]> rows;
+    in-out property <[Item]> pins;
+    in-out property <int> number;
+    in-out property <bool> more;
+    callback act(string,int);
+    function fire(name:string) {root.act(name,0);}
+    property <bool> sending-page: page == 0 || page == 1;
+    property <bool> packed: page == 1 || compress;
+    property <bool> resuming: page == 1 ? resume-file : compress && resume-text;
+    HorizontalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        Rectangle { width: 184px; background: #f4f7fe;
+            VerticalLayout {
+                padding: 13px; spacing: 5px;
+                HorizontalLayout {height: 65px; padding-left: 9px; spacing: 10px;
+                    Image { source: @image-url("icons/brand.svg"); width: 30px; height: 30px; y:(parent.height - self.height) / 2; }
+                    Label { text: "TypeRelay"; font-size: 19px; font-weight: 700; color: #172541; }
+                }
+                Action { rail: true; glyph: @image-url("icons/text.svg"); label: "发送文本"; selected: root.page == 0; pressed => { root.act("nav",0); } }
+                Action { rail: true; glyph: @image-url("icons/file.svg"); label: "文件传输"; selected: root.page == 1; pressed => { root.act("nav",1); } }
+                Action { rail: true; glyph: @image-url("icons/chat.svg"); label: "常用语"; selected: root.page == 2 || root.page == 6; pressed => { root.act("nav",2); } }
+                Action { rail: true; glyph: @image-url("icons/history.svg"); label: "传输历史"; selected: root.page == 3; pressed => { root.act("nav",3); } }
+                Rectangle { height: 10px; }
+                Rule {}
+                HorizontalLayout {height: 35px; padding-left: 10px;
+                    Note { text: "置顶常用语"; }
+                    Action { label: "＋"; pressed => {root.fire("new");} }
+                }
+                for p in root.pins: Action {rail: true; height: 34px; glyph: @image-url("icons/star.svg"); label: p.heading; pressed => {root.act("load",p.key);}}
+                if root.pins.length == 0: Note { text: "   星标后在这里载入"; height: 26px; }
+                Rectangle {vertical-stretch: 1;}
+                Rule {}
+                Action {rail: true; glyph: @image-url("icons/monitor.svg"); label: root.visible-panel ? "悬浮窗    开" : "悬浮窗    关"; selected: root.visible-panel; pressed => {root.fire("float");}}
+                Action {rail: true; glyph: @image-url("icons/settings.svg"); label: "设置"; selected: root.page == 4; pressed => {root.act("nav",4);} }
+                HorizontalLayout {height: 33px;
+                    Action { label: "关于"; selected: root.page == 5; pressed => {root.act("nav",5);} }
+                    Rectangle {}
+                    Action { label: "退出"; pressed => {root.fire("exit");} }
+                }
+            }
+        }
+        Rectangle { width: 1px; background: #e0e7f3; }
+        VerticalLayout {
+            width: root.width - 185px;
+            padding: 24px; padding-top: 20px; spacing: 13px;
+            HorizontalLayout {height: 44px; spacing: 7px;
+                Label {font-size: 22px; font-weight: 700; color: #152744;
+                    text: root.page == 0 ? "发送文本" : root.page == 1 ? "文件传输" : root.page == 2 ? "常用语" : root.page == 3 ? "传输历史" : root.page == 4 ? "设置" : root.page == 5 ? "关于" : root.editing-id > 0 ? "编辑常用语" : "新建常用语";
+                }
+                if root.page == 0: Action {label: "直接键入"; selected: !root.compress; pressed => {root.compress=false;}}
+                if root.page == 0: Action {label: "压缩传输"; selected: root.compress; pressed => {root.compress=true;}}
+                if root.page == 1: Action {label:"发送文件"; selected: !root.resume-file; pressed => {root.resume-file=false;}}
+                if root.page == 1: Action {label:"续传 / 补传"; selected: root.resume-file; pressed => {root.resume-file=true;}}
+                if root.page == 2: Action {label:"＋ 新建常用语"; primary: true; pressed => {root.fire("new");}}
+                if root.page == 3: Action {label:"文本"; selected: root.tab == 0; pressed => {root.act("history",0);}}
+                if root.page == 3: Action {label:"文件"; selected: root.tab == 1; pressed => {root.act("history",1);}}
+                if root.page == 4: Action {label:"速度与延迟"; selected: root.pref-tab == 0; pressed => {root.pref-tab=0;}}
+                if root.page == 4: Action {label:"输入与隐私"; selected: root.pref-tab == 1; pressed => {root.pref-tab=1;}}
+                Action {label:root.top ? "已置顶" : "置顶";glyph:@image-url("icons/pin.svg");selected:root.top;pressed=>{root.fire("pin");}}
+            }
+            if root.busy: Rectangle { background: #fff5e0; border-radius: 8px; height: 44px;
+                HorizontalLayout {padding-left: 13px; padding-right: 6px;
+                    Label {text:root.paused ? "任务已暂停 · 回到原输入位置，在悬浮窗继续" : "正在处理 · Esc 停止";color:#94530d;}
+                    Action {label:"停止";danger:true;pressed=>{root.fire("stop");}}
+                    Action {label:root.paused ? "返回目标" : "收起主窗口";pressed=>{root.fire("hide");}}
+                }
+            }
+            if root.page == 0: VerticalLayout {spacing: 8px;
+                HorizontalLayout {spacing: 3px; height: 35px;
+                    Action {label:"粘贴";glyph:@image-url("icons/paste.svg");pressed=>{root.fire("paste");}}
+                    Action {label:"打开文本";glyph:@image-url("icons/file.svg");enabled:!root.busy;pressed=>{root.fire("open");}}
+                    Action {label:"存为常用语";glyph:@image-url("icons/star.svg");enabled:root.draft!="";pressed=>{root.fire("bookmark");}}
+                    Rectangle {}
+                    if root.can-undo: Action {label:"撤销替换";pressed=>{root.fire("undo");}}
+                    Action {label:"清空";pressed=>{root.fire("clear");}}
+                }
+                TextEdit {text <=> root.draft; font-size:16px; wrap: word-wrap;placeholder-text:"输入、粘贴文字，或拖入文本文件…";edited=>{root.fire("count");}}
+                HorizontalLayout {height:32px;spacing: 9px;
+                    Note {text: root.counts;}
+                    Note {text:"打开编码";horizontal-stretch:0;}
+                    ComboBox {width:104px;model:["自动","UTF-8","GBK"];current-index <=> root.encoding;}
+                    if root.compress: CheckBox {text:"续传 / 补传";checked <=> root.resume-text;}
+                }
+            }
+            if root.page == 1: Rectangle { background: #f6f9ff; border-radius: 12px; border-width: 1px; border-color: #d8e4ff;
+                VerticalLayout {alignment:center;spacing:16px;padding:16px;
+                    Image {source:@image-url("icons/file.svg");height:46px;colorize:#2353de;}
+                    Label {text:root.path=="" ? "拖入文件，或从电脑中选择" : root.path;wrap:word-wrap;horizontal-alignment:center;font-size:16px;height:55px;}
+                    HorizontalLayout {alignment:center;
+                        Note {text:root.file-info;horizontal-stretch:0;}
+                        Action {label:root.path=="" ? "选择文件" : "重新选择";selected:true;pressed=>{root.fire("choose");}}
+                        Action {label:"文件历史";pressed=>{root.act("history",1);}}
+                    }
+                }
+            }
+            if root.sending-page && root.packed: HorizontalLayout {height:35px;spacing:8px;
+                CheckBox {text:"分块校验";checked <=> root.frames;}
+                Note {text:"在目标电脑打开 rx47.html，点击接收区";}
+                Action {label:"发送接收页源码";selected:true;enabled:!root.busy;pressed=>{root.fire("deploy");}}
+            }
+            if root.sending-page && root.resuming: LineEdit {text <=> root.entry;placeholder-text: root.frames ? "填入 Repair 码（标签和块号）":"实收数:末尾 8–32 个字符";}
+            if root.sending-page: HorizontalLayout {height:35px; spacing: 9px;
+                if !root.packed: ComboBox {width:140px;model:["扫描码","Unicode"];current-index <=> root.input-mode;}
+                Note {text:"倒计时 (秒)";horizontal-stretch:0;}
+                Num {width:56px;text <=> root.countdown;}
+                Action {glyph:@image-url("icons/clock.svg"); label:root.rate=="0" ? "全速" : root.rate+" 字/秒";pressed=>{root.fire("speed");}}
+                Rectangle {}
+                Action {label:"高级设置"; glyph:@image-url("icons/settings.svg");pressed=>{root.fire("speed");}}
+            }
+            if root.page == 2 || root.page == 3: VerticalLayout {spacing:10px;
+                HorizontalLayout {height:35px;spacing:8px;
+                    LineEdit {text <=> root.query; placeholder-text:root.page==2 ? "搜索名称或正文" : root.tab==0 ? "搜索完整正文" : "搜索文件路径"; edited=>{root.fire("query");}}
+                    if root.page==3: Action {label:root.tab==0 ? "清空文本历史" : "清空文件历史";danger:true;pressed=>{root.fire("purge");}}
+                }
+                Rectangle {
+                    if root.rows.length==0: Note {text:"没有匹配的记录";horizontal-alignment:center;}
+                    ScrollView {
+                        VerticalLayout {
+                            for row in root.rows: Rectangle {height:78px;
+                                HorizontalLayout {padding-right:4px;spacing:2px;
+                                    if row.kind==3: Action {glyph:@image-url("icons/star.svg");label:"";selected:row.pinned;pressed=>{root.act("star",row.key);}}
+                                    VerticalLayout {padding:9px;spacing:3px;
+                                        Label {text:row.heading;font-weight:600;}
+                                        Note {text:row.detail;}
+                                    }
+                                    if row.kind!=3: Action {label:row.badge;selected:row.badge=="已核对";pressed=>{root.act("verify",row.key);}}
+                                    Action {label:row.kind==2 ? "选择" : "载入";pressed=>{root.act("load",row.key);}}
+                                    if row.kind==3: Action {label:"编辑";pressed=>{root.act("edit",row.key);}}
+                                    if row.kind==1 || row.kind==2: Action {label:"续传";pressed=>{root.act("resume",row.key);}}
+                                    Action {label:row.kind==3 ? "直接发送" : "重发";selected:true;enabled:!root.busy;pressed=>{root.act("resend",row.key);}}
+                                    Action {label:"删除";danger:true;pressed=>{root.act("delete",row.key);}}
+                                }
+                                Rule {y:parent.height - 1px;}
+                            }
+                            Rectangle {vertical-stretch:1;}
+                        }
+                    }
+                }
+                HorizontalLayout {height:34px;spacing:8px;
+                    Note {text:root.page==2 ? "星标前三条可从悬浮窗发送" : root.tab==1 ? "仅记录路径，重发将读取当前文件" : "保留发送前的完整原文";}
+                    Action {label:"上一页";enabled:root.number>1;pressed=>{root.act("page",-1);}}
+                    Note {text:"第 " + root.number + " 页";horizontal-stretch:0;}
+                    Action {label:"下一页";enabled:root.more;pressed=>{root.act("page",1);}}
+                }
+            }
+            if root.page==6: VerticalLayout {spacing:12px;
+                LineEdit {text <=> root.phrase-name;placeholder-text:"常用语名称";}
+                TextEdit {text <=> root.phrase-body;placeholder-text:"常用语正文";font-size:16px;wrap:word-wrap;}
+                HorizontalLayout {height:42px;alignment:end;spacing:8px;
+                    Action {label:"取消";pressed=>{root.act("nav",2);}}
+                    Action {label:"保存常用语";primary:true;pressed=>{root.fire("save-phrase");}}
+                }
+            }
+            if root.page==4 && root.pref-tab==0: VerticalLayout {spacing:12px;alignment:start;
+                HorizontalLayout {height:35px;spacing:10px;
+                    RowLabel {text:"速度 (字/秒)";}
+                    Num {text <=> root.rate;edited=>{root.fire("preview");}}
+                    Note {text:"0 不限速，最高 10000。远程桌面建议先试 500。";}
+                }
+                HorizontalLayout {height:35px;spacing:10px;
+                    RowLabel {text:"文件批量上限";}
+                    Num {text <=> root.batch;edited=>{root.fire("preview");}}
+                    Note {text:root.preview;}
+                }
+                Rule {}
+                CheckBox {text:"根据速度自动调整按键与 Shift 延迟";checked <=> root.auto-delay;toggled=>{root.fire("preview");}}
+                if root.auto-delay: Note {text:"目标字符周期  " + root.auto-key + "  ms          Shift 延迟  " + root.auto-shift + "  ms";}
+                if !root.auto-delay: HorizontalLayout {height:35px;spacing:10px;
+                    RowLabel {text:"按键延迟 (ms)";}
+                    Num {text <=> root.delay;edited=>{root.fire("preview");}}
+                    RowLabel {text:"Shift 延迟 (ms)";}
+                    Num {text <=> root.guard;}
+                    Note {text:"最多 4 位小数";}
+                }
+                HorizontalLayout {height:35px;spacing:10px;
+                    RowLabel {text:"计时器";}
+                    ComboBox {width:206px;model:["自动 · 优先高精度","标准等待计时器","Sleep"];current-index <=> root.timer-mode;}
+                    Rectangle {}
+                }
+                HorizontalLayout { alignment:start; Action {label:"恢复默认速度与延迟";selected:true;pressed=>{root.fire("reset");}} }
+            }
+            if root.page==4 && root.pref-tab==1: VerticalLayout {spacing:14px;alignment:start;
+                HorizontalLayout {height:35px;spacing:12px;
+                    RowLabel {text:"直接键入换行";}
+                    ComboBox {width:175px;model:["Enter","Shift+Enter","不发送换行"];current-index <=> root.newline;}
+                    CheckBox {text:"Tab 转为 4 个空格";checked <=> root.spaces;}
+                    Rectangle {}
+                }
+                HorizontalLayout {height:35px;spacing:9px;
+                    CheckBox {text:"直接键入超过";checked <=> root.confirm;}
+                    Num {text <=> root.threshold;}
+                    Note {text:"字符前确认";}
+                }
+                CheckBox {text:"倒计时开始后隐藏主窗口";checked <=> root.hide-main;}
+                Rule {}
+                CheckBox {text:"暂停记录新的传输历史";checked <=> root.private;}
+                CheckBox {text:"隐藏历史列表中的正文和路径";checked <=> root.mask;}
+                Note {text:"历史和常用语保存在本机，正文与路径由 Windows 当前账户加密。";}
+                Note {text:"Ctrl + Alt + V 读取剪贴板并发送      Esc 停止当前任务";}
+            }
+            if root.page==5: VerticalLayout {spacing:18px;alignment:center;
+                Image {source:@image-url("icons/brand.svg");height:65px;}
+                Label {text:"TypeRelay   2.0.0 RC1";font-weight:700;font-size:22px;horizontal-alignment:center;}
+                Note {text:"请仅向已获授权的目标发送内容。";horizontal-alignment:center;}
+                AboutSlint {}
+            }
+            Rule {}
+            HorizontalLayout {height:44px;spacing:6px;
+                Note {text:root.warning!="" ? root.warning : root.message; color:root.warning!="" ? #af3426 : #52688c;wrap:word-wrap;}
+                if root.warning!="": Action {label:"详情";pressed=>{root.fire("details");}}
+                if root.sending-page && !root.private: CheckBox {text:"本次不记录";checked <=> root.once;}
+                if root.sending-page: Action {label:root.resuming ? "开始续传" : root.page==1 ? "发送文件" : root.compress ? "压缩发送" : "开始键入";glyph:@image-url("icons/send.svg");primary:true;enabled:!root.busy;pressed=>{root.fire("start");}}
+                if root.page==4: Action {label:"保存设置";primary:true;enabled:!root.busy;pressed=>{root.fire("apply");}}
+            }
+        }
+    }
+}

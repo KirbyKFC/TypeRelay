@@ -50,15 +50,28 @@ pub enum Notice {
         reply: Sender<TextChoice>,
     },
     Loaded(String),
+    TextMode {
+        scan: bool,
+        skipped: usize,
+    },
     Countdown(String),
     Status(String),
+    State {
+        paused: bool,
+        focused: bool,
+    },
+    Outcome {
+        sent: usize,
+        total: usize,
+        complete: bool,
+    },
     Done(String),
 }
 pub struct Job {
     pub settings: Settings,
     pub path: PathBuf,
     pub control: Arc<Control>,
-    pub tx: Sender<Notice>,
+    pub tx: super::UiSender<Notice>,
 }
 impl Job {
     pub fn run(self, task: Task) {
@@ -145,6 +158,7 @@ impl Job {
             previous: 0,
             key_delay,
             extra_delay: 0,
+            last_state: None,
         })
     }
     fn execute(&self, task: Task) -> Result<String> {
@@ -166,8 +180,6 @@ impl Job {
             return Ok("已打开文本文件".into());
         }
         let mut ini = Ini::load(&self.path)?;
-        cfg.store(&mut ini);
-        ini.save(&self.path)?;
         match task {
             Task::Load(_) => unreachable!(),
             Task::Text(value) => {
@@ -196,11 +208,16 @@ impl Job {
                         }
                         TextChoice::Cancel => return Err(invalid("已取消本次输入，原文已保留")),
                     }
-                } else if cfg.confirm && count > cfg.threshold as usize {
+                }
+                if cfg.confirm && count > cfg.threshold as usize {
                     self.confirm(format!(
                         "即将输入 {count} 个字符。请确认目标可以接收这些内容。"
                     ))?
                 }
+                if value.ends_with('\n') {
+                    self.confirm("文本以换行结尾，可能提交消息或执行命令。继续发送吗？".into())?;
+                }
+                let _ = self.tx.send(Notice::TextMode { scan, skipped });
                 let run = self.begin(count, scan, 0, "目标输入框")?;
                 let hint = if skipped > 0 {
                     format!("已忽略 {skipped} 个特殊字符，请核对")
@@ -328,6 +345,7 @@ struct Run<'a> {
     previous: usize,
     key_delay: i64,
     extra_delay: i64,
+    last_state: Option<(bool, bool)>,
 }
 impl Run<'_> {
     fn after(&mut self) {
@@ -374,8 +392,22 @@ impl Run<'_> {
     fn ready(&mut self, single: bool) -> Result<(usize, i64)> {
         let c = &self.job.control;
         loop {
-            self.keyboard.target.check(c)?;
-            let paused = c.check(true)? == State::Paused;
+            // Input methods perform the final foreground check at submission.
+            // Poll here only while parked or about to resume.
+            let focused = if c.paused.load(SeqCst) || self.last_state.is_some_and(|(p, _)| p) {
+                self.keyboard.target.focused(c)?
+            } else {
+                cancelled(c)?;
+                true
+            };
+            if !focused {
+                c.paused.store(true, SeqCst);
+            }
+            let paused = !focused || c.check(true)? == State::Paused;
+            if self.last_state != Some((paused, focused)) {
+                self.last_state = Some((paused, focused));
+                let _ = self.job.tx.send(Notice::State { paused, focused });
+            }
             let rate = c.rate.load(SeqCst);
             self.progress(paused, rate);
             if paused {
@@ -386,7 +418,7 @@ impl Run<'_> {
             let now = ticks();
             let left = self.clock.remaining(now, rate).max(self.extra_delay - now);
             if left > 0 {
-                self.timer.wait(left);
+                self.timer.wait(left.min(self.timer.freq / 50));
                 continue;
             }
             let cap = batch_size(self.job.settings.batch, rate, single);
@@ -399,21 +431,30 @@ impl Run<'_> {
     fn text(mut self, value: &str, shift_enter: bool, hint: &str) -> String {
         let mut fallback = false;
         let result = value.chars().try_for_each(|ch| {
-            self.ready(true)?;
-            // Pacer already schedules successive key starts including fractional
-            // ticks. Never add another full period after releasing the key.
-            let shift_ticks = if self.job.settings.auto_delay {
-                self.clock.shift_ticks()
-            } else {
-                self.job.settings.hold.ticks(self.timer.freq)
-            };
-            fallback |= self.keyboard.character(
-                ch,
-                shift_enter,
-                shift_ticks,
-                &self.timer,
-                &self.job.control,
-            )?;
+            loop {
+                self.ready(true)?;
+                // Pacer already schedules successive key starts including fractional
+                // ticks. Never add another full period after releasing the key.
+                let shift_ticks = if self.job.settings.auto_delay {
+                    self.clock.shift_ticks()
+                } else {
+                    self.job.settings.hold.ticks(self.timer.freq)
+                };
+                let result = self.keyboard.character(
+                    ch,
+                    shift_enter,
+                    shift_ticks,
+                    &self.timer,
+                    &self.job.control,
+                );
+                match result {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    r => {
+                        fallback |= r?;
+                        break;
+                    }
+                }
+            }
             self.position += 1;
             self.after();
             Ok(())
@@ -439,18 +480,21 @@ impl Run<'_> {
             if save.key.is_some() {
                 n = n.min(save.upper - self.position)
             }
-            if single {
-                self.keyboard.character(
-                    data[0] as char,
-                    false,
-                    0,
-                    &self.timer,
-                    &self.job.control,
-                )?;
-                self.position += 1;
+            let result = if single {
+                self.keyboard
+                    .character(data[0] as char, false, 0, &self.timer, &self.job.control)
+                    .map(|_| self.position += 1)
             } else {
                 self.keyboard
-                    .batch(&data[..n], &self.job.control, &mut self.position)?;
+                    .batch(&data[..n], &self.job.control, &mut self.position)
+            };
+            if let Err(e) = result {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    continue;
+                }
+                return Err(e);
+            }
+            if !single {
                 self.clock.sent(now, n);
             }
             data = &data[n..];
@@ -464,6 +508,11 @@ impl Run<'_> {
     }
 
     fn summary(&self, result: Result<()>, hint: &str) -> String {
+        let _ = self.job.tx.send(Notice::Outcome {
+            sent: self.position,
+            total: self.total,
+            complete: result.is_ok() && self.position == self.total,
+        });
         let avg = self.position as f64 / self.start.elapsed().as_secs_f64().max(0.001);
         let message = match result {
             Ok(()) => hint.into(),

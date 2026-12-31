@@ -118,6 +118,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_batch_respects_speed_cap_and_manual_delay() {
+        for (rate, expected) in [
+            (0, 16),
+            (1, 1),
+            (100, 1),
+            (101, 2),
+            (300, 3),
+            (500, 4),
+            (10_000, 4),
+        ] {
+            assert_eq!(batch_size(16, rate, false), expected);
+            assert_eq!(batch_size(2, rate, false), expected.min(2));
+            assert_eq!(batch_size(16, rate, true), 1);
+        }
+        assert_eq!(batch_size(64, 0, false), 64);
+    }
+
+    #[test]
     fn high_rates_preserve_fractional_ticks_across_batches() {
         let freq = 10_000_000;
         for rate in [1001, 1500, 2000, 3333, 5000, 9999, 10000] {
