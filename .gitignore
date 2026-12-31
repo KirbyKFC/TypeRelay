@@ -1,0 +1,8 @@
+/target/
+/dist/
+*.exe
+*.zip
+*.ini
+*.ini.tmp
+*.log
+.env

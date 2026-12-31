@@ -1,0 +1,84 @@
+use crate::invalid;
+use encoding_rs::GBK;
+use std::io::Result;
+
+pub const ENCODINGS: [&str; 3] = ["自动", "UTF-8", "GBK"];
+pub const LINES: [&str; 3] = ["Enter", "Shift+Enter", "不发送换行"];
+pub const MODES: [&str; 2] = ["扫描码（远程桌面）", "Unicode（本机窗口）"];
+
+pub fn normalize(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+pub fn crlf(s: &str) -> String {
+    normalize(s).replace('\n', "\r\n")
+}
+
+fn utf16(data: &[u8], le: bool) -> Result<String> {
+    if !data.len().is_multiple_of(2) {
+        return Err(invalid("UTF-16 字节数为奇数"));
+    }
+    let units = data.as_chunks::<2>().0.iter().map(|c| {
+        if le {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .map_err(|_| invalid("UTF-16 编码无效"))
+}
+fn read(data: &[u8], mode: usize) -> Result<String> {
+    if mode == 0 {
+        if let Some(d) = data.strip_prefix(&[255, 254]) {
+            return utf16(d, true);
+        }
+        if let Some(d) = data.strip_prefix(&[254, 255]) {
+            return utf16(d, false);
+        }
+        // A BOM-less UTF-16 text containing ASCII often has NULs on just one side.
+        if data.len() >= 2 && data.len().is_multiple_of(2) && data.contains(&0) {
+            let even = data.iter().step_by(2).filter(|&&b| b == 0).count();
+            let odd = data.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+            if odd != even {
+                return utf16(data, odd > even);
+            }
+        }
+    }
+    if mode != 2 {
+        let raw = data.strip_prefix(&[239, 187, 191]).unwrap_or(data);
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return Ok(s.to_owned());
+        }
+        if mode == 1 || raw.len() != data.len() {
+            return Err(invalid("UTF-8 编码无效"));
+        }
+    }
+    GBK.decode_without_bom_handling_and_without_replacement(data)
+        .map(|s| s.into_owned())
+        .ok_or_else(|| invalid("GBK 编码无效，请核对文件编码"))
+}
+pub fn decode(data: &[u8], mode: usize) -> Result<String> {
+    let s = read(data, mode)?;
+    if s.contains('\0') {
+        return Err(invalid("含 NUL 的内容请使用文件模式"));
+    }
+    Ok(s)
+}
+pub fn prepare(s: &str, newline: usize, spaces: bool) -> String {
+    let mut text = normalize(s);
+    if newline == 2 {
+        text.retain(|c| c != '\n')
+    }
+    if spaces {
+        text = text.replace('\t', "    ")
+    }
+    text
+}
+
+// In protocol alphabet order. Physical set-1 positions also distinguish US from alternative layouts.
+pub const SHIFTED: &[u8; 47] = b")!@#$%^&*(ABCDEFGHIJKLMNOPQRSTUVWXYZ~_+{}|:\"<>?";
+pub const US_CODES: [u8; 47] = [
+    11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25,
+    16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 41, 12, 13, 26, 27, 43, 39, 40, 51, 52, 53,
+];

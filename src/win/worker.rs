@@ -1,0 +1,357 @@
+use super::{
+    input::{Keyboard, cancelled, starting_keys},
+    timer::{Timer, ticks},
+};
+use std::{
+    fs,
+    io::Result,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::Ordering::SeqCst,
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use typerelay::{
+    invalid,
+    pacing::{Control, Pacer, State, batch_size},
+    protocol::{Packet, Request},
+    settings::{Ini, Settings},
+    text,
+};
+
+pub enum Task {
+    Text(String),
+    File {
+        path: PathBuf,
+        entry: Option<String>,
+    },
+    Load(PathBuf),
+}
+pub enum Notice {
+    Confirm(String, Sender<bool>),
+    Loaded(String),
+    Countdown(String),
+    Status(String),
+    Done(String),
+}
+pub struct Job {
+    pub settings: Settings,
+    pub path: PathBuf,
+    pub control: Arc<Control>,
+    pub tx: Sender<Notice>,
+}
+impl Job {
+    pub fn run(self, task: Task) {
+        let result = self
+            .execute(task)
+            .unwrap_or_else(|e| format!("已停止 · {e}"));
+        let _ = self.tx.send(Notice::Done(result));
+    }
+    fn confirm(&self, msg: String) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Notice::Confirm(msg, tx))
+            .map_err(|_| invalid("窗口已关闭"))?;
+        loop {
+            cancelled(&self.control)?;
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(true) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => return Err(invalid("未确认发送")),
+            }
+        }
+    }
+    fn begin(&self, total: usize, scan: bool, base: usize) -> Result<Run<'_>> {
+        let ms = (self.settings.countdown * 1000).max(350);
+        let mut last = None;
+        let mut due = Instant::now() + Duration::from_millis(ms as u64);
+        loop {
+            cancelled(&self.control)?;
+            let remain = due.saturating_duration_since(Instant::now());
+            let held = starting_keys();
+            if remain.is_zero() && !held {
+                break;
+            }
+            if held && remain.is_zero() {
+                due = Instant::now() + Duration::from_millis(100)
+            }
+            let seconds = remain.as_millis().div_ceil(1000);
+            if last != Some((seconds, held)) {
+                last = Some((seconds, held));
+                let msg = if held {
+                    "请松开快捷键或鼠标".into()
+                } else {
+                    format!("{seconds} 秒后开始 · 请点进目标区域 · Esc 取消")
+                };
+                let _ = self.tx.send(Notice::Countdown(msg));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let keyboard = Keyboard::new(scan)?;
+        keyboard.target.check(&self.control)?;
+        let timer = Timer::new();
+        let clock = Pacer::new(timer.freq);
+        let start = Instant::now();
+        let _ = self.tx.send(Notice::Status(format!(
+            "本机 {base} / {} · 正在输入",
+            base + total
+        )));
+        Ok(Run {
+            job: self,
+            keyboard,
+            clock,
+            timer,
+            start,
+            total,
+            base,
+            position: 0,
+            last: start,
+            previous: 0,
+            extra_delay: 0,
+        })
+    }
+    fn execute(&self, task: Task) -> Result<String> {
+        let cfg = &self.settings;
+        if let Task::Load(path) = task {
+            let mut buf = Vec::new();
+            let mut file = fs::File::open(path)?;
+            let mut part = vec![0; 65536];
+            loop {
+                cancelled(&self.control)?;
+                let n = std::io::Read::read(&mut file, &mut part)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&part[..n]);
+            }
+            let value = text::decode(&buf, cfg.encoding)?;
+            let _ = self.tx.send(Notice::Loaded(value));
+            return Ok("已打开文本文件".into());
+        }
+        let mut ini = Ini::load(&self.path)?;
+        cfg.store(&mut ini);
+        ini.save(&self.path)?;
+        match task {
+            Task::Load(_) => unreachable!(),
+            Task::Text(value) => {
+                let value = text::prepare(&value, cfg.newline, cfg.spaces);
+                let count = value.chars().count();
+                if count == 0 {
+                    return Err(invalid("没有可输入的文本"));
+                }
+                if cfg.confirm && count > cfg.threshold as usize {
+                    self.confirm(format!(
+                        "即将输入 {count} 个字符。请确认目标可以接收这些内容。"
+                    ))?
+                }
+                let mut run = self.begin(count, cfg.scan, 0)?;
+                let mut fallback = false;
+                let result = value.chars().try_for_each(|ch| {
+                    run.ready(true)?;
+                    fallback |= run.keyboard.character(
+                        ch,
+                        cfg.newline == 1,
+                        cfg.hold,
+                        &run.timer,
+                        &self.control,
+                    )?;
+                    run.position += 1;
+                    run.after();
+                    Ok(())
+                });
+                Ok(run.summary(
+                    result,
+                    if fallback {
+                        "部分字符使用了 Unicode，请核对"
+                    } else {
+                        "请核对目标内容"
+                    },
+                ))
+            }
+            Task::File { path, entry } => {
+                let mut packet = Packet::open(&path, || cancelled(&self.control))?;
+                let request = match (cfg.frames, entry.as_deref()) {
+                    (false, None) => Request::Plain,
+                    (false, Some(entry)) => Request::Resume {
+                        entry,
+                        upper: ini.upper(packet.key()),
+                    },
+                    (true, None) => Request::Frames,
+                    (true, Some(code)) => Request::Repair(code),
+                };
+                let plan = packet.plan(request)?;
+                let mode = match (cfg.frames, entry.is_some()) {
+                    (false, false) => "普通包 · 使用空白接收页，重置此文件的进度".into(),
+                    (false, true) => {
+                        format!("普通续传 · 末尾匹配，从第 {} 个字符开始", plan.start() + 1)
+                    }
+                    (true, false) => "分块校验 · 使用空白接收页".into(),
+                    (true, true) => "分块补传 · 追加到原接收页，请勿 Reset".into(),
+                };
+                self.confirm(format!("{}  ·  {} 字节\nSHA-256\n{}\n\n{}\n扫描码 · 本次发送 {} 个字符\n请在本机与目标端选择美式英文并关闭 Caps Lock。\n\n开始倒计时吗？",packet.name(),packet.bytes(),packet.sha(),mode,plan.count()))?;
+                let mut run = self.begin(plan.count(), true, plan.start())?;
+                let key = packet.key().to_owned();
+                let mut save = Checkpoint {
+                    path: &self.path,
+                    ini: &mut ini,
+                    key: (!plan.framed()).then_some(&key),
+                    base: plan.start(),
+                    upper: 0,
+                };
+                let result = packet.stream(&plan, |data| run.bytes(data, &mut save));
+                if let Err(e) = save.write(run.position) {
+                    return Err(std::io::Error::other(format!(
+                        "{} · 保存进度失败 {e}",
+                        run.summary(result, "请核对")
+                    )));
+                }
+                Ok(run.summary(result, "请点 Verify 并核对文件名与 SHA-256"))
+            }
+        }
+    }
+}
+struct Checkpoint<'a> {
+    path: &'a Path,
+    ini: &'a mut Ini,
+    key: Option<&'a str>,
+    base: usize,
+    upper: usize,
+}
+impl Checkpoint<'_> {
+    fn write(&mut self, n: usize) -> Result<()> {
+        if let Some(key) = self.key {
+            self.ini.set("base47v1", key, self.base + n);
+            self.ini.save(self.path)?;
+        }
+        self.upper = n;
+        Ok(())
+    }
+}
+
+struct Run<'a> {
+    job: &'a Job,
+    keyboard: Keyboard,
+    timer: Timer,
+    clock: Pacer,
+    start: Instant,
+    last: Instant,
+    total: usize,
+    base: usize,
+    position: usize,
+    previous: usize,
+    extra_delay: i64,
+}
+impl Run<'_> {
+    fn after(&mut self) {
+        self.extra_delay = if self.job.settings.delay == 0 {
+            0
+        } else {
+            ticks() + self.timer.freq * self.job.settings.delay as i64 / 1000
+        };
+    }
+    fn progress(&mut self, paused: bool, rate: u32) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f64();
+        if dt < 0.25 {
+            return;
+        }
+        let current = (self.position - self.previous) as f64 / dt;
+        let avg = self.position as f64 / now.duration_since(self.start).as_secs_f64();
+        let eta = if paused || current == 0.0 {
+            "—".into()
+        } else {
+            let seconds = ((self.total - self.position) as f64 / current).ceil() as u64;
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        };
+        let state = if paused {
+            "暂停 · 核对位置后继续".into()
+        } else if rate == 0 {
+            "不限速".into()
+        } else {
+            format!("限速 {rate}")
+        };
+        let _ = self.job.tx.send(Notice::Status(format!(
+            "本机 {} / {}  ·  当前 {current:.0}  平均 {avg:.0} 字/秒  ·  剩余 {eta}  ·  {state}",
+            self.base + self.position,
+            self.base + self.total
+        )));
+        self.last = now;
+        self.previous = self.position;
+    }
+    fn ready(&mut self, single: bool) -> Result<(usize, i64)> {
+        let c = &self.job.control;
+        loop {
+            self.keyboard.target.check(c)?;
+            let paused = c.check(true)? == State::Paused;
+            let rate = c.rate.load(SeqCst);
+            self.progress(paused, rate);
+            if paused {
+                self.clock.reset();
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let now = ticks();
+            let left = self.clock.remaining(now, rate).max(self.extra_delay - now);
+            if left > 0 {
+                self.timer.wait(left);
+                continue;
+            }
+            let cap = batch_size(self.job.settings.batch, rate, single);
+            if single {
+                self.clock.sent(now, 1)
+            }
+            return Ok((cap, now));
+        }
+    }
+    fn bytes(&mut self, mut data: &[u8], save: &mut Checkpoint<'_>) -> Result<()> {
+        let cfg = &self.job.settings;
+        let single = cfg.hold != 0 || cfg.delay != 0;
+        while !data.is_empty() {
+            if save.key.is_some() && self.position == save.upper {
+                save.write((self.position + 8192).min(self.total))?;
+            }
+            let (cap, now) = self.ready(single)?;
+            let mut n = data.len().min(cap);
+            if save.key.is_some() {
+                n = n.min(save.upper - self.position)
+            }
+            if single {
+                self.keyboard.character(
+                    data[0] as char,
+                    false,
+                    cfg.hold,
+                    &self.timer,
+                    &self.job.control,
+                )?;
+                self.position += 1;
+            } else {
+                self.keyboard
+                    .batch(&data[..n], &self.job.control, &mut self.position)?;
+                self.clock.sent(now, n);
+            }
+            data = &data[n..];
+            self.after();
+        }
+        Ok(())
+    }
+    fn summary(&self, result: Result<()>, hint: &str) -> String {
+        let avg = self.position as f64 / self.start.elapsed().as_secs_f64().max(0.001);
+        let message = match result {
+            Ok(()) => hint.into(),
+            Err(e) => format!("中断 · {e}，请核对接收进度"),
+        };
+        format!(
+            "本机已发 {} / {} · 平均 {avg:.0} 字/秒 · {message}",
+            self.base + self.position,
+            self.base + self.total
+        )
+    }
+}

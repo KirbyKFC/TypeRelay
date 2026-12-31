@@ -1,0 +1,30 @@
+[package]
+name = "typerelay"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/KirbyKFC/TypeRelay"
+description = "Windows 键入助手与 Base47 v1 文件发送端"
+
+[[bin]]
+name = "TypeRelay"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10.9"
+encoding_rs = "0.8.35"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
+  "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory",
+  "Win32_System_SystemServices", "Win32_System_Performance", "Win32_System_Threading",
+  "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging"
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
