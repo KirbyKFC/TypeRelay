@@ -92,22 +92,124 @@ Load progress <input type=file id=f>
   verify.onclick=()=>inspect(1);
   backup.onclick=()=>inspect(2);
 
-  // Decode only a fully verified TypeRelay gzip packet. Limit actual bytes
-  // instead of trusting the gzip trailer. Retain the original line endings for copy.
-  async function show(blob){
-    if(!window.DecompressionStream)throw 'Use current Chrome/Edge to unpack text';
-    let reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-    let utf=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}), text='', size=0;
-    try {
-      for(;;){
-        let {value,done}=await reader.read();
-        if(done)break;
-        if((size+=value.length)>16777216)throw 'Text exceeds 16 MiB';
-        text+=utf.decode(value,{stream:true});
+  // Offline fallback for the sender's single gzip member. The caller verifies
+  // SHA-256 and the exact 14-byte header format (FComment, "TR1", NUL).
+  function unpack(data,limit){
+    function bad(){throw 'Invalid gzip'}
+    let end=data.length-8, pos=14*8, used=0;
+    if(end<16)bad();
+    let trailer=new DataView(data.buffer,data.byteOffset+end);
+    let size=trailer.getUint32(4,true);
+    if(size>limit)throw 'Text exceeds 16 MiB';
+    let out=new Bytes(size);
+    function bits(n){
+      let i=pos>>>3, shift=pos&7;
+      if((pos+=n)>end*8)bad();
+      return (data[i]|data[i+1]<<8|data[i+2]<<16)>>>shift & (1<<n)-1;
+    }
+    // Canonical Huffman codes are read most significant bit first. A leading
+    // sentinel bit keeps codes of different lengths in separate table ranges.
+    function tree(lengths,complete){
+      let table=[], code=0, max=Math.max(...lengths);
+      for(let n=1;n<=max;n++){
+        code*=2;
+        for(let i=0;i<lengths.length;i++)if(lengths[i]==n)table[(1<<n)+code++]=i;
       }
-      text+=utf.decode();
-    }finally{reader.cancel().catch(()=>{})}
-    if(!size||text.includes('\0'))throw 'Invalid text';
+      // Only literal/distance alphabets may have a single one-bit code.
+      // An empty distance alphabet is valid until a back-reference is used.
+      if(code!=(1<<max) && (complete||max>1))bad();
+      return ()=>{
+        let k=1;
+        while(k<(1<<max)){
+          k=2*k+bits(1);
+          if(table[k]!=null)return table[k];
+        }
+        bad();
+      };
+    }
+    // Lengths have four codes per extra bit, distances have two.
+    function offset(i,group){
+      let n=(i>>group)-1, span=1<<group;
+      return n<1?i:((span+i%span)<<n)+bits(n);
+    }
+    let last,fixed;
+    do{
+      last=bits(1);
+      let type=bits(2),lit,dist;
+      if(type==3)bad();
+      if(!type){
+        pos=Math.ceil(pos/8)*8;
+        let n=bits(16);
+        if((n^bits(16))!=65535||used+n>size||pos+8*n>end*8)bad();
+        out.set(data.subarray(pos/8,pos/8+n),used);
+        pos+=8*n;used+=n;
+        continue;
+      }
+      if(type==1){
+        if(!fixed)fixed=[tree(Array.from({length:288},(_,i)=>i<144?8:i<256?9:i<280?7:8)),
+          tree(Array(32).fill(5))];
+        [lit,dist]=fixed;
+      }else{
+        let a=257+bits(5), b=1+bits(5), c=4+bits(4);
+        if(a>286||b>30)bad();
+        let lengths=Array(19).fill(0);
+        for(let i of [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15].slice(0,c))lengths[i]=bits(3);
+        let read=tree(lengths,true), all=[];
+        while(all.length<a+b){
+          let v=read();
+          if(v<16)all.push(v);
+          else{
+            if(v==16&&!all.length)bad();
+            let n=v==18?11+bits(7):3+bits(v-14);
+            while(n--)all.push(v==16?all[all.length-1]:0);
+          }
+        }
+        if(all.length!=a+b||!all[256])bad();
+        lit=tree(all.slice(0,a));
+        dist=tree(all.slice(a));
+      }
+      for(;;){
+        let v=lit();
+        if(v==256)break;
+        if(used>=size||v>285)bad();
+        if(v<256)out[used++]=v;
+        else{
+          let n=v==285?258:3+offset(v-257,2), code=dist();
+          if(code>29)bad();
+          let back=1+offset(code,1);
+          if(back>used||used+n>size)bad();
+          // Back-references can overlap the bytes currently being written.
+          while(n--){out[used]=out[used-back];used++}
+        }
+      }
+    }while(!last);
+    if(used!=size||Math.ceil(pos/8)!=end)bad();
+    let crc=-1;
+    for(let byte of out){
+      crc^=byte;
+      for(let i=0;i<8;i++)crc=crc>>>1^(-(crc&1)&0xedb88320);
+    }
+    if((~crc>>>0)!=trailer.getUint32(0,true))bad();
+    return out;
+  }
+
+  // Decode only verified TypeRelay text. Keep the native streaming path on
+  // newer browsers and enforce the same output limit on both paths.
+  async function show(blob,data){
+    let limit=16777216, utf=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}), text='';
+    if(window.DecompressionStream&&blob.stream){
+      let reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader(), size=0;
+      try {
+        for(;;){
+          let {value,done}=await reader.read();
+          if(done)break;
+          if((size+=value.length)>limit)throw 'Text exceeds 16 MiB';
+          text+=utf.decode(value,{stream:true});
+        }
+        text+=utf.decode();
+      }finally{reader.cancel().catch(()=>{})}
+    }else text=utf.decode(unpack(data,limit));
+    if(!text||text.includes('\0'))throw 'Invalid text';
     // Bounded layout cost even for multi-megabyte single lines. Avoid splitting
     // a UTF-16 surrogate pair or a CRLF at a page boundary.
     let pages=[];
@@ -144,7 +246,8 @@ Load progress <input type=file id=f>
     busy=group.disabled=true;
     let info='';
     try {
-      if(source)insert((await source.text()).trim());
+      // Chrome 73 supports Response.text(), but has no Blob.text().
+      if(source)insert((await (source.text?source:new Response(source)).text()).trim());
       flush();
       info=length+' received\nTail: '+tail+'\n';
       if(mode==2){
@@ -211,7 +314,7 @@ Load progress <input type=file id=f>
       let blob=new Blob([out]), units=' bytes', digest='SHA-256 ';
       if(name=='TypeRelay.txt.gz'&&out[0]==31&&out[1]==139&&out[2]==8&&out[3]==16&&
           decoder.decode(out.subarray(10,14))=='TR1\0'){
-        blob=await show(blob);
+        blob=await show(blob,out);
         name='TypeRelay.txt';
         units=' UTF-8 bytes';
         digest='SHA-256 (gzip) ';
