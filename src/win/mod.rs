@@ -12,7 +12,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::Ordering::SeqCst,
+        atomic::{AtomicBool, Ordering::SeqCst},
         mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
@@ -56,7 +56,12 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 // Post to the event loop instead of continuously polling channels. Win32
 // modal dialogs and window positioning may re-enter the window procedures.
 fn wake() {
-    let _ = slint::invoke_from_event_loop(|| {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, SeqCst) {
+        return;
+    }
+    if slint::invoke_from_event_loop(|| {
+        PENDING.store(false, SeqCst);
         APP.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 if let Some(app) = slot.as_mut() {
@@ -66,7 +71,11 @@ fn wake() {
                 slint::Timer::single_shot(Duration::from_millis(10), wake);
             }
         });
-    });
+    })
+    .is_err()
+    {
+        PENDING.store(false, SeqCst);
+    }
 }
 
 struct UiSender<T>(mpsc::Sender<T>);
@@ -104,6 +113,8 @@ struct App {
     ui: Desk,
     panel: panel::Panel,
     db: Library,
+    search_timer: slint::Timer,
+    count_timer: slint::Timer,
     path: PathBuf,
     cfg: Settings,
     active: Option<Active>,
@@ -124,7 +135,9 @@ impl App {
     }
     fn count(&self) {
         let value = self.ui.get_draft();
-        let lines = usize::from(!value.is_empty()) + value.matches('\n').count();
+        self.count_timer.stop();
+        let lines = usize::from(!value.is_empty())
+            + value.as_bytes().iter().filter(|&&b| b == b'\n').count();
         self.ui
             .set_counts(format!("{} 个字符  ·  {lines} 行", value.chars().count()).into());
     }
@@ -179,6 +192,7 @@ impl App {
         if let Some(a) = &mut self.active {
             if !a.state.running {
                 a.control.stopped.store(true, SeqCst);
+                a.thread.thread().unpark();
             } else if !a.state.paused || !a.control.paused.load(SeqCst) {
                 a.state.show_after_pause = true;
                 a.control.paused.store(true, SeqCst);
@@ -252,7 +266,9 @@ impl App {
             match &task {
                 Task::Text(s) => record(TEXT, s.clone()),
                 Task::Compressed { value, .. } => record(PACKED, value.clone()),
-                Task::File { path, .. } => record(FILE, path.to_string_lossy().into_owned()),
+                Task::File { path, .. } => {
+                    record(FILE, Arc::new(path.to_string_lossy().into_owned()))
+                }
                 _ => None,
             }
         };
@@ -293,11 +309,13 @@ impl App {
     fn stop(&self) {
         if let Some(a) = &self.active {
             a.control.stopped.store(true, SeqCst);
+            a.thread.thread().unpark();
         }
     }
     fn finish(&mut self, msg: &str) {
         if let Some(a) = self.active.take() {
             a.control.stopped.store(true, SeqCst);
+            a.thread.thread().unpark();
             let _ = a.thread.join();
             unsafe {
                 UnregisterHotKey(self.panel.hwnd, 2);
@@ -403,11 +421,13 @@ impl App {
         }
     }
     fn refresh(&self) -> Result<()> {
+        self.search_timer.stop();
         if matches!(self.ui.get_page(), 2 | 3) {
             self.db.query(
                 self.group(),
                 self.ui.get_query().to_string(),
                 (self.ui.get_number() - 1).max(0) as usize,
+                self.ui.get_mask(),
             )?;
         }
         Ok(())
@@ -416,6 +436,7 @@ impl App {
         if self.ui.get_page() <= 1 {
             self.returning_to = self.ui.get_page();
         }
+        self.db.cancel_query();
         self.ui.set_page(page);
         self.ui.set_query("".into());
         self.ui.set_number(1);
@@ -425,7 +446,7 @@ impl App {
     }
     fn item(&self, r: Record) -> Item {
         let (heading, detail) = if r.kind == PHRASE {
-            (r.name, r.value)
+            (r.name, Arc::unwrap_or_clone(r.value))
         } else {
             let kind = match r.kind {
                 FILE => "文件",
@@ -436,7 +457,7 @@ impl App {
             let shown = if self.ui.get_mask() {
                 "内容已隐藏".into()
             } else {
-                r.value
+                Arc::unwrap_or_clone(r.value)
             };
             (shown, format!("{kind}   ·   {}", r.meta))
         };
@@ -452,8 +473,10 @@ impl App {
     fn records(&mut self) -> Result<()> {
         while let Ok(reply) = self.db.recv.try_recv() {
             match reply {
-                Reply::Changed => {
-                    self.db.request(Request::Pins)?;
+                Reply::Changed { pins } => {
+                    if pins {
+                        self.db.request(Request::Pins)?;
+                    }
                     self.refresh()?;
                 }
                 Reply::Error(e) => self.warn(&e),
@@ -504,10 +527,10 @@ impl App {
         } else if op == "edit" {
             self.ui.set_editing_id(r.id);
             self.ui.set_phrase_name(r.name.into());
-            self.ui.set_phrase_body(r.value.into());
+            self.ui.set_phrase_body(r.value.as_str().into());
             self.nav(6)?;
         } else if r.kind == FILE {
-            let path = PathBuf::from(&r.value);
+            let path = PathBuf::from(r.value.as_str());
             if !path.is_file() {
                 if confirm(self.main, "原路径的文件已丢失。重新选择文件吗？")
                     && let Some(new) = choose(self.main, &self.cfg.dir, "重新定位文件")
@@ -574,11 +597,11 @@ impl App {
             }
         } else if u.get_compress() {
             Task::Compressed {
-                value: text::crlf(&u.get_draft()),
+                value: Arc::new(text::crlf(&u.get_draft())),
                 entry,
             }
         } else {
-            Task::Text(u.get_draft().to_string())
+            Task::Text(Arc::new(u.get_draft().to_string()))
         };
         self.start(task, None)
     }
@@ -592,6 +615,7 @@ impl App {
                         a.control.paused.store(true, SeqCst);
                     } else if a.state.focused {
                         a.control.paused.store(false, SeqCst);
+                        a.thread.thread().unpark();
                     }
                 }
             } else {
@@ -634,7 +658,10 @@ impl App {
             Event::Action(op, id) => (op, id),
         };
         let op = op.as_str();
-        if !matches!(op, "details" | "count" | "position") {
+        if !matches!(
+            op,
+            "details" | "count" | "recount" | "position" | "search-ready"
+        ) {
             self.warn("");
         }
         match op {
@@ -675,9 +702,16 @@ impl App {
                     self.count();
                 }
             }
-            "count" => self.count(),
+            "count" if u.get_draft().len() >= 65536 => {
+                self.count_timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(90),
+                    || action("recount", 0),
+                );
+            }
+            "count" | "recount" => self.count(),
             "clip" if self.active.is_none() => {
-                self.start(Task::Text(clipboard(self.main)?), None)?
+                self.start(Task::Text(Arc::new(clipboard(self.main)?)), None)?
             }
             "deploy" => self.start(Task::Receiver, None)?,
             "choose" => {
@@ -707,8 +741,19 @@ impl App {
             }
             "query" => {
                 u.set_number(1);
-                self.refresh()?;
+                self.db.cancel_query();
+                if u.get_query().is_empty() {
+                    self.refresh()?;
+                } else {
+                    self.search_timer.start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_millis(160),
+                        || action("search-ready", 0),
+                    );
+                }
             }
+            "search-ready" => self.refresh()?,
+            "mask" if u.get_mask() => self.db.request(Request::Forget)?,
             "page" => {
                 u.set_number((u.get_number() + id).max(1));
                 self.refresh()?;
@@ -733,7 +778,7 @@ impl App {
                     kind: PHRASE,
                     id: u.get_editing_id(),
                     name,
-                    value,
+                    value: Arc::new(value),
                     ..Record::default()
                 }))?;
                 self.nav(2)?;
@@ -812,12 +857,40 @@ impl slint::winit_030::CustomApplicationHandler for IdleGuard {
         _: &slint::winit_030::winit::event_loop::ActiveEventLoop,
     ) -> slint::winit_030::EventResult {
         let mut msg = MSG::default();
-        if self.last.elapsed() < Duration::from_millis(1)
+        if self.last.elapsed() < Duration::from_millis(8)
             && unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) } == 0
         {
             self.empty = self.empty.saturating_add(1);
             if self.empty >= 3 {
-                thread::sleep(Duration::from_millis(4));
+                // New input can interrupt this wait. Some virtual displays
+                // signal pending input even though the queue remains empty.
+                // Keep the original short yield during foreground typing.
+                // Polling an additional native message wait here contends
+                // with the sender and its target on remote/virtual displays.
+                let typing = APP.with(|slot| {
+                    slot.try_borrow().is_ok_and(|app| {
+                        app.as_ref()
+                            .and_then(|a| a.active.as_ref())
+                            .is_some_and(|a| a.state.running && !a.state.paused)
+                    })
+                });
+                if typing {
+                    thread::sleep(Duration::from_millis(4));
+                    self.last = Instant::now();
+                    return slint::winit_030::EventResult::Propagate;
+                }
+                let ms = if self.empty < 6 { 6 } else { 16 };
+                let start = Instant::now();
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(0, null(), ms, QS_ALLINPUT, 0);
+                    let remaining =
+                        Duration::from_millis(ms.into()).saturating_sub(start.elapsed());
+                    if !remaining.is_zero()
+                        && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) == 0
+                    {
+                        thread::sleep(remaining);
+                    }
+                }
             }
         } else {
             self.empty = 0;
@@ -915,6 +988,8 @@ fn attach(ui: Desk, main: HWND, ini: &Ini, path: PathBuf, cfg: Settings) -> Resu
         main,
         panel,
         db,
+        search_timer: slint::Timer::default(),
+        count_timer: slint::Timer::default(),
         path,
         cfg,
         active: None,

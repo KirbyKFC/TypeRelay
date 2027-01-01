@@ -87,11 +87,9 @@ impl Target {
         cancelled(c)?;
         let mut pid = 0;
         unsafe {
-            if IsWindow(self.hwnd) == 0
-                || IsWindow(self.focus) == 0
-                || GetWindowThreadProcessId(self.hwnd, &mut pid) != self.thread
-                || pid != self.pid
-            {
+            // The thread id captured at startup is nonzero. An invalid HWND
+            // returns zero here, so a separate IsWindow probe adds no evidence.
+            if GetWindowThreadProcessId(self.hwnd, &mut pid) != self.thread || pid != self.pid {
                 return Err(invalid("原目标已关闭，已停止"));
             }
             // A mouse-down or an Alt+Tab can precede the activation change.
@@ -107,13 +105,19 @@ impl Target {
                     return Ok(false);
                 }
             }
-            Ok(IsIconic(self.hwnd) == 0
+            let focused = IsIconic(self.hwnd) == 0
                 && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
                     .into_iter()
                     .any(down)
                 && focused_control(self.hwnd, self.thread) == Some(self.focus)
                 && GetForegroundWindow() == self.hwnd
-                && focused_control(self.hwnd, 0) == Some(self.focus))
+                && focused_control(self.hwnd, 0) == Some(self.focus);
+            // Both GUI queues must report the original live control. Probe
+            // a missing child only to distinguish a pause from a closed target.
+            if !focused && self.focus != self.hwnd && IsWindow(self.focus) == 0 {
+                return Err(invalid("原目标已关闭，已停止"));
+            }
+            Ok(focused)
         }
     }
     // A thread in the middle of activating another window can still report the
@@ -153,7 +157,7 @@ impl Target {
         }
         // Check *after* refreshing the message queue, immediately before
         // committing input. Do not retry a character that's already committed.
-        if !self.focused(c)? {
+        if !self.focused(c)? || c.paused.load(SeqCst) {
             c.paused.store(true, SeqCst);
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }

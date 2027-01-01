@@ -1,7 +1,10 @@
 use crate::{invalid, protocol::Packet};
 use encoding_rs::GBK;
 use flate2::{Compression, GzBuilder};
-use std::io::{Cursor, Result, Write};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Result, Write},
+};
 
 pub const ENCODINGS: [&str; 3] = ["自动", "UTF-8", "GBK"];
 pub const LINES: [&str; 3] = ["Enter", "Shift+Enter", "不发送换行"];
@@ -33,10 +36,24 @@ pub fn compressed_packet(
 }
 
 pub fn normalize(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
+    if !s.contains('\r') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut pieces = s.split('\r');
+    out.push_str(pieces.next().unwrap_or_default());
+    for part in pieces {
+        out.push('\n');
+        out.push_str(part.strip_prefix('\n').unwrap_or(part));
+    }
+    out
 }
 pub fn crlf(s: &str) -> String {
-    normalize(s).replace('\n', "\r\n")
+    if s.contains('\r') {
+        normalize(s).replace('\n', "\r\n")
+    } else {
+        s.replace('\n', "\r\n")
+    }
 }
 
 fn utf16(data: &[u8], le: bool) -> Result<String> {
@@ -92,6 +109,13 @@ pub fn decode(data: &[u8], mode: usize) -> Result<String> {
     Ok(s)
 }
 pub fn prepare(s: &str, newline: usize, spaces: bool) -> String {
+    prepared(s, newline, spaces).into_owned()
+}
+/// Direct typing usually needs no changes to the immutable history snapshot.
+pub fn prepared(s: &str, newline: usize, spaces: bool) -> Cow<'_, str> {
+    if !s.contains('\r') && (newline != 2 || !s.contains('\n')) && (!spaces || !s.contains('\t')) {
+        return Cow::Borrowed(s);
+    }
     let mut text = normalize(s);
     if newline == 2 {
         text.retain(|c| c != '\n')
@@ -99,7 +123,7 @@ pub fn prepare(s: &str, newline: usize, spaces: bool) -> String {
     if spaces {
         text = text.replace('\t', "    ")
     }
-    text
+    Cow::Owned(text)
 }
 
 /// Printable US keyboard characters plus the two supported control keys.
@@ -117,3 +141,27 @@ pub const US_CODES: [u8; 47] = [
     11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25,
     16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 41, 12, 13, 26, 27, 43, 39, 40, 51, 52, 53,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transformations_preserve_original() {
+        let source = "中文🙂\nSecond line";
+        assert!(matches!(prepared(source, 0, true), Cow::Borrowed(_)));
+        for value in ["", "\r\n", "\r\r\n\r", "a\r\nb\rc\n\t中文🙂", source] {
+            let lf = value.replace("\r\n", "\n").replace('\r', "\n");
+            assert_eq!(normalize(value), lf);
+            assert_eq!(crlf(value), lf.replace('\n', "\r\n"));
+            assert_eq!(
+                prepare(value, 2, true),
+                lf.replace('\n', "").replace('\t', "    ")
+            );
+        }
+        let mut filtered = prepared(source, 0, false);
+        filtered.to_mut().retain(scan_char);
+        assert_eq!(filtered, "\nSecond line");
+        assert_eq!(source, "中文🙂\nSecond line");
+    }
+}

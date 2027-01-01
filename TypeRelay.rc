@@ -1,8 +1,8 @@
 101 ICON "TypeRelay.ico"
 1 24 "TypeRelay.manifest"
 1 VERSIONINFO
-FILEVERSION 2,0,0,1
-PRODUCTVERSION 2,0,0,1
+FILEVERSION 2,0,0,2
+PRODUCTVERSION 2,0,0,2
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -11,11 +11,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", "TypeRelay - Windows typing assistant\0"
-      VALUE "FileVersion", "2.0.0.1\0"
+      VALUE "FileVersion", "2.0.0.2\0"
       VALUE "InternalName", "TypeRelay\0"
       VALUE "OriginalFilename", "TypeRelay.exe\0"
       VALUE "ProductName", "TypeRelay\0"
-      VALUE "ProductVersion", "2.0.0-rc.1\0"
+      VALUE "ProductVersion", "2.0.0-rc.2\0"
     END
   END
   BLOCK "VarFileInfo"

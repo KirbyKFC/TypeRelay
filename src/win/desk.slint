@@ -66,7 +66,7 @@ component Action inherits Rectangle {
 component RowLabel inherits Label { width: 114px; }
 component Num inherits LineEdit { horizontal-alignment: center; width: 94px; }
 export component Desk inherits Window {
-    title: "TypeRelay  ·  2.0.0 RC1";
+    title: "TypeRelay  ·  2.0.0 RC2";
     icon: @image-url("icons/brand.svg");
     preferred-width: 964px; preferred-height: 642px;
     min-width: 890px; min-height: 602px;
@@ -312,13 +312,13 @@ export component Desk inherits Window {
                 CheckBox {text:"倒计时开始后隐藏主窗口";checked <=> root.hide-main;}
                 Rule {}
                 CheckBox {text:"暂停记录新的传输历史";checked <=> root.private;}
-                CheckBox {text:"隐藏历史列表中的正文和路径";checked <=> root.mask;}
+                CheckBox {text:"隐藏历史列表中的正文和路径";checked <=> root.mask;toggled=>{root.fire("mask");}}
                 Note {text:"历史和常用语保存在本机，正文与路径由 Windows 当前账户加密。";}
                 Note {text:"Ctrl + Alt + V 读取剪贴板并发送      Esc 停止当前任务";}
             }
             if root.page==5: VerticalLayout {spacing:18px;alignment:center;
                 Image {source:@image-url("icons/brand.svg");height:65px;}
-                Label {text:"TypeRelay   2.0.0 RC1";font-weight:700;font-size:22px;horizontal-alignment:center;}
+                Label {text:"TypeRelay   2.0.0 RC2";font-weight:700;font-size:22px;horizontal-alignment:center;}
                 Note {text:"请仅向已获授权的目标发送内容。";horizontal-alignment:center;}
                 AboutSlint {}
             }

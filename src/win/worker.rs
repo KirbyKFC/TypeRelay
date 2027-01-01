@@ -25,10 +25,10 @@ use typerelay::{
 const RECEIVER: &str = include_str!(concat!(env!("OUT_DIR"), "/rx47.html"));
 
 pub enum Task {
-    Text(String),
+    Text(Arc<String>),
     Receiver,
     Compressed {
-        value: String,
+        value: Arc<String>,
         entry: Option<String>,
     },
     File {
@@ -179,11 +179,11 @@ impl Job {
             let _ = self.tx.send(Notice::Loaded(value));
             return Ok("已打开文本文件".into());
         }
-        let mut ini = Ini::load(&self.path)?;
+
         match task {
             Task::Load(_) => unreachable!(),
             Task::Text(value) => {
-                let mut value = text::prepare(&value, cfg.newline, cfg.spaces);
+                let mut value = text::prepared(&value, cfg.newline, cfg.spaces);
                 let mut count = value.chars().count();
                 if count == 0 {
                     return Err(invalid("没有可输入的文本"));
@@ -202,7 +202,7 @@ impl Job {
                             if remaining == 0 {
                                 return Err(invalid("忽略特殊字符后没有可输入的内容"));
                             }
-                            value.retain(text::scan_char);
+                            value.to_mut().retain(text::scan_char);
                             skipped = count - remaining;
                             count = remaining;
                         }
@@ -233,13 +233,13 @@ impl Job {
             }
             Task::File { path, entry } => {
                 let packet = Packet::open(&path, || cancelled(&self.control))?;
-                self.send_packet(packet, entry, &mut ini, None)
+                self.send_packet(packet, entry, &mut Ini::load(&self.path)?, None)
             }
             Task::Compressed { value, entry } => {
                 let packet = text::compressed_packet(&value, || cancelled(&self.control))?;
                 let bytes = value.len();
                 drop(value);
-                self.send_packet(packet, entry, &mut ini, Some(bytes))
+                self.send_packet(packet, entry, &mut Ini::load(&self.path)?, Some(bytes))
             }
         }
     }
@@ -355,13 +355,13 @@ impl Run<'_> {
             ticks() + self.key_delay
         };
     }
-    fn progress(&mut self, paused: bool, rate: u32) {
+    fn progress(&mut self, paused: bool, rate: u32, force: bool) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
-        if dt < 0.25 {
+        if dt < 0.25 && !force {
             return;
         }
-        let current = (self.position - self.previous) as f64 / dt;
+        let current = (self.position - self.previous) as f64 / dt.max(0.001);
         let avg = self.position as f64 / now.duration_since(self.start).as_secs_f64();
         let eta = if paused || current == 0.0 {
             "—".into()
@@ -397,28 +397,38 @@ impl Run<'_> {
             let focused = if c.paused.load(SeqCst) || self.last_state.is_some_and(|(p, _)| p) {
                 self.keyboard.target.focused(c)?
             } else {
-                cancelled(c)?;
+                // synchronize() polls Esc before contacting the target, and
+                // focused() polls again before submission. Avoid a third poll.
                 true
             };
             if !focused {
                 c.paused.store(true, SeqCst);
             }
             let paused = !focused || c.check(true)? == State::Paused;
-            if self.last_state != Some((paused, focused)) {
+            let changed = self.last_state != Some((paused, focused));
+            if changed {
                 self.last_state = Some((paused, focused));
                 let _ = self.job.tx.send(Notice::State { paused, focused });
             }
             let rate = c.rate.load(SeqCst);
-            self.progress(paused, rate);
+            if !paused || changed {
+                self.progress(paused, rate, changed);
+            }
             if paused {
                 self.clock.reset();
-                thread::sleep(Duration::from_millis(10));
+                // Stop and resume unpark the worker immediately. Only passive
+                // focus updates need periodic checks while no input is sent.
+                thread::park_timeout(Duration::from_millis(80));
                 continue;
             }
             let now = ticks();
             let left = self.clock.remaining(now, rate).max(self.extra_delay - now);
             if left > 0 {
-                self.timer.wait(left.min(self.timer.freq / 50));
+                // Long delays must remain interruptible between timer slices.
+                if left >= self.timer.freq / 100 {
+                    cancelled(c)?;
+                }
+                self.timer.wait(left);
                 continue;
             }
             let cap = batch_size(self.job.settings.batch, rate, single);
